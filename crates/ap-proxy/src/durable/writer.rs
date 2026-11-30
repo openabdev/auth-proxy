@@ -311,6 +311,10 @@ impl Shared {
         self.count_failure(Class::NonWaiting);
     }
 
+    pub(crate) fn count_deny_rate_limited(&self, n: u64) {
+        self.deny_rate_limited.fetch_add(n, Ordering::SeqCst);
+    }
+
     pub(crate) fn count_refused(&self) {
         self.refused.fetch_add(1, Ordering::SeqCst);
     }
@@ -374,7 +378,13 @@ impl Shared {
     }
 
     pub(crate) fn begin_shutdown(&self) {
-        self.closing.store(true, Ordering::SeqCst);
+        // Store under the queue lock: the writer checks `closing` with the lock held and then
+        // waits, so a store outside the lock could slip between its check and its wait and the
+        // wake-up would be lost.
+        {
+            let _q = self.lock();
+            self.closing.store(true, Ordering::SeqCst);
+        }
         self.cv.notify_all();
     }
 

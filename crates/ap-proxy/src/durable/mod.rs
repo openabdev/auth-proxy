@@ -6,6 +6,7 @@
 //! tests. `DurableSink` is the handle the request path holds.
 
 pub mod backend;
+pub mod bucket;
 pub mod failpoints;
 pub mod fs;
 pub mod record;
@@ -22,7 +23,7 @@ mod segment_tests;
 pub(crate) mod writer_tests;
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use tokio::sync::oneshot;
 
@@ -72,6 +73,7 @@ pub fn start_from_config(
 /// The durable sink: a handle to the writer thread. Cheap to share behind an `Arc`.
 pub struct DurableSink {
     shared: Arc<Shared>,
+    deny: Mutex<bucket::DenyBucket>,
 }
 
 fn random_boot() -> String {
@@ -136,7 +138,8 @@ impl DurableSink {
             .name("audit-writer".into())
             .spawn(move || writer::run(sh, st))
             .map_err(|_| StartupError::Spawn)?;
-        Ok(Arc::new(DurableSink { shared }))
+        let deny = Mutex::new(bucket::DenyBucket::new(shared.mono_ms()));
+        Ok(Arc::new(DurableSink { shared, deny }))
     }
 
     /// The boot id of this process (16 hex characters).
@@ -250,9 +253,44 @@ impl DurableSink {
         });
     }
 
+    /// Queue a `deny` record of the held route (4A item 2). Denies pass through a token bucket
+    /// (200 per second, burst 400); past it they are counted, and one `deny_rate_limited` record
+    /// with the count is written at most once per second. The summary is written by the next
+    /// deny after the second has passed, or at shutdown. Never waits and never fails the request.
+    pub fn append_deny(&self, rec: Record) {
+        let now = self.shared.mono_ms();
+        let (verdict, summary) = {
+            let mut b = self.deny.lock().unwrap_or_else(|p| p.into_inner());
+            let v = b.take(now);
+            (v, b.summary_due(now))
+        };
+        if verdict == bucket::Deny::Limited {
+            self.shared.count_deny_rate_limited(1);
+        } else {
+            self.append_non_waiting(rec);
+        }
+        if let Some(n) = summary {
+            self.write_deny_summary(n);
+        }
+    }
+
+    fn write_deny_summary(&self, count: u64) {
+        match Record::deny_rate_limited(count) {
+            Ok(r) => self.append_non_waiting(r),
+            Err(_) => self.shared.count_non_waiting_drop(),
+        }
+    }
+
     /// Stop accepting, drain the queue and wait up to `shutdown_grace_ms` (4.3). Returns whether
     /// the writer drained. The writer thread is never joined, so a blocked sync cannot stop exit.
     pub async fn shutdown(&self) -> bool {
+        let left = {
+            let mut b = self.deny.lock().unwrap_or_else(|p| p.into_inner());
+            b.take_all(self.shared.mono_ms())
+        };
+        if let Some(n) = left {
+            self.write_deny_summary(n);
+        }
         self.shared.begin_shutdown();
         self.shared
             .wait_drained(self.shared.params.shutdown_grace)

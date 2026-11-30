@@ -897,3 +897,75 @@ async fn a_gap_that_does_not_fit_latches_the_quota_instead_of_failing() {
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert_eq!(fs.calls().len(), n);
 }
+
+// ---------------------------------------------------------------- deny bucket (4A item 2)
+
+fn deny_rec() -> Record {
+    use ap_core::audit::AuditRec;
+    Record::from_deny(
+        &AuditRec {
+            identity: "muse-pilot".into(),
+            session: None,
+            generation: None,
+            route: Some("discord".into()),
+            method: "POST".into(),
+            path: "/hold/ok".into(),
+            aws_target: None,
+            decision: "deny",
+            code: Some("no_grant".into()),
+            status: 423,
+            duration_ms: 1,
+            bytes_sent: None,
+        },
+        record::Pipeline::Passthrough,
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_deny_flood_is_bounded_by_the_bucket_and_summarised_once() {
+    let fs = MemFs::new();
+    let mut p = params();
+    p.channel_capacity = 4096;
+    let sink = start(&fs, p);
+    for _ in 0..1000 {
+        sink.append_deny(deny_rec());
+    }
+    // The bucket let about 400 through and counted the rest, without waiting or failing.
+    let c = sink.counters();
+    assert!(
+        c.deny_rate_limited >= 590 && c.deny_rate_limited <= 600,
+        "{c:?}"
+    );
+    assert!(sink.shutdown().await);
+    let k = kinds(&fs);
+    let denies = k.iter().filter(|x| *x == "deny").count();
+    assert!((400..=410).contains(&denies), "{denies}");
+    // One summary at shutdown, carrying the count the bucket suppressed.
+    let sums: Vec<_> = fs
+        .records()
+        .into_iter()
+        .filter(|v| v["kind"] == "deny_rate_limited")
+        .collect();
+    assert_eq!(sums.len(), 1, "{k:?}");
+    assert_eq!(sums[0]["count"].as_u64().unwrap(), c.deny_rate_limited);
+}
+
+#[tokio::test]
+async fn a_deny_flood_cannot_make_gating_records_fail_with_channel_full() {
+    let fs = MemFs::new();
+    let sink = start(&fs, params());
+    fs.script_sync([SyncAct::Block]);
+    // The writer takes the first job and blocks in `sync_data`; the rest queue up.
+    sink.append_non_waiting(hold_rec("completed"));
+    until("writer blocked", || fs.blocked() == 1).await;
+    for _ in 0..500 {
+        sink.append_deny(deny_rec());
+    }
+    let c = sink.counters();
+    assert!(c.queue_depth <= 8, "non-waiting stays within half: {c:?}");
+    // A gating record still finds a slot: it waits and times out, it is not refused as full.
+    let r = sink.append_gating(hold_rec("held")).await;
+    assert_eq!(r, Err(AppendError::Timeout));
+    fs.release(Release::Ok);
+}

@@ -77,6 +77,8 @@ pub struct PtApp {
     /// Telegram buttons mode: `Some(base)` makes the notification link `{base}/view/<token>` (the
     /// no-login one-time view) and sends the approve and deny buttons. `None` is option C.
     pub(crate) view_base: Option<String>,
+    /// The durable file sink of `audit.mode = "fail_closed"`. `None` is `best_effort`.
+    pub(crate) durable: Option<Arc<crate::durable::DurableSink>>,
     /// Source of "now" for the option B pilot expiry (design 4.5). Tests replace it.
     pub(crate) clock: Arc<dyn Clock + Send + Sync>,
     #[cfg(any(test, feature = "matrix-upstream"))]
@@ -138,6 +140,14 @@ impl PtApp {
         inner.view_base = view_base.map(|v| v.trim_end_matches('/').to_string());
     }
 
+    /// Hand the app the durable sink of `fail_closed`. Called right after construction, while this
+    /// is the only handle.
+    pub(crate) fn set_durable(app: &mut Arc<PtApp>, sink: Arc<crate::durable::DurableSink>) {
+        Arc::get_mut(app)
+            .expect("the durable sink is set before the app is shared")
+            .durable = Some(sink);
+    }
+
     /// Replace the clock that the option B pilot expiry reads. Called right after construction,
     /// while this is the only handle.
     #[cfg(test)]
@@ -197,6 +207,7 @@ impl PtApp {
             notifier: None,
             approval_base: None,
             view_base: None,
+            durable: None,
             clock: Arc::new(SystemClock),
             #[cfg(any(test, feature = "matrix-upstream"))]
             pause: pause::Pause::new(),

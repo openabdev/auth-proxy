@@ -47,6 +47,28 @@ impl Drop for CancelOnDrop {
     }
 }
 
+/// Build the sink the `[audit]` table asks for, or `None` for `best_effort`. Every failure is a
+/// startup error (4.8). `agent_uid` is the agent's UID where the profile declares it.
+pub fn start_from_config(
+    audit: &ap_core::config::Audit,
+    agent_uid: Option<u32>,
+) -> Result<Option<Arc<DurableSink>>, StartupError> {
+    use ap_core::config::AuditMode;
+    if audit.mode != AuditMode::FailClosed {
+        return Ok(None);
+    }
+    // SAFETY: a plain getter with no arguments.
+    let euid = unsafe { libc::geteuid() };
+    fs::check_uid_separation(euid, agent_uid)?;
+    let dir = audit
+        .dir
+        .as_deref()
+        .ok_or(StartupError::DirOpen(std::io::ErrorKind::InvalidInput))?;
+    let backend = fs::FsBackend::open(dir)?;
+    let notice: Notice = Arc::new(|m| eprintln!("{m}"));
+    DurableSink::start(Box::new(backend), Params::from_config(audit), notice).map(Some)
+}
+
 /// The durable sink: a handle to the writer thread. Cheap to share behind an `Arc`.
 pub struct DurableSink {
     shared: Arc<Shared>,

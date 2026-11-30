@@ -1,33 +1,35 @@
 # Durable, fail-closed audit: an opt-in mode
 
-Status: **draft, revision 3. Not final, no implementation before a confirming council review.** Revision 3
-resolves the three blockers that the second council review (opus5) raised; section 0 lists them.
-Design note only. No code in this change.
+Status: **revision 4. The design of stage 1 (durable fail-closed for held writes) is complete and awaits
+owner approval; stages 2 to 5 are follow-ups, not part of the closure of #32 (section 10).** Revision 4
+refreshes the facts against merged code, covers the asynchronous hold mode, and resolves or removes every
+open point that revision 3 listed in section 0. Design note only. No code in this change.
 Issue: #32 (p2, enhancement). Related: #1 (RFC, open question 5), #5 (approval lines), PR #29
-(Muse stage 2, **in review, not merged, and still changing**).
+(Muse stage 2, **merged 2026-11-18**), PR #45 (asynchronous polling for the Muse route, **merged
+2026-11-22**).
 
 ## How claims are labelled
 
-- **[read]**: read in code, docs or library source. Code facts are for `origin/main` at `3878421`
+- **[read]**: read in code, docs or library source. Code facts are for `origin/main` at `4b98b42`
   unless the text says "PR #29". PR #29 facts say the commit they were read at.
 - **[M]**: measured. The only measurement in this note is the fsync cost in section 4.6, on macOS.
 - **[I]**: inferred from what I read or from general system behaviour. Not checked here.
 - **[A]**: assumed. A value or a decision I picked and the owner may change.
 
-PR #29 is in review and moves. The first revision of this note read it at `6f3e678`; this revision
-re-read the points that matter at `e7818ad` (section 12). Every statement about PR #29 is a fact about
-those commits only. This design depends on the *shape* of PR #29 (a fallible write that must succeed
-before a write is forwarded, and a `forward_started` record that must be durable before the upstream
-connect and the first request byte, which PR #29 must move to; section 1.2), not on names, signatures or line numbers.
+PR #29 and PR #45 are merged. Revisions 1 to 3 read PR #29 while it was in review, at `6f3e678` and
+`e7818ad`; revision 4 re-read the points that matter on merged `origin/main` at `4b98b42` (section 12). This
+design depends on the *shape* of the merged code (a fallible write that must succeed before a write is
+forwarded, and a `forward_started` record that `fail_closed` must make durable before the upstream connect
+and the first request byte; section 1.2), not on names, signatures or line numbers.
 
 Decisions are marked in section 11 as **DECIDED** (settled in review, change only with a new review) or
 **OWNER APPROVED DEFAULT (2026-11-19)** (the owner approved these values; any one can still be replaced).
 Where the text depends on an approved default, it says so.
 
-## 0. Revision 3: resolved blockers, chosen direction, and what is not guaranteed
+## 0. Resolved blockers, chosen direction, and what is not guaranteed
 
 **Chosen direction: option B**, the durable fail-closed mode described in this note, for held writes
-first. Both council members chose B and rated it reversible. This note does not restate the alternatives
+first. The review chose B and rated it reversible. This note does not restate the alternatives
 labelled A and C; the labels are not defined in revisions 1 and 2.
 
 Blocker 1, `forward_started` and the first byte (section 3.2, 4.2, 7.1, 10 test 6). **Resolved by
@@ -58,16 +60,22 @@ sidecar traffic, denials or refusals (they stay on stdout in stage 1 and are not
 is not deleted, truncated or replaced by someone with file access; the disk's flush honesty; restart
 recovery of records that were queued but not acknowledged; anything after an `emptyDir` pod is deleted,
 unless the records were shipped first; read access to the file by any UID that can bypass file mode
-(root in the container); and the dependence on PR #29's shape, which is in review and must change in one
+(root in the container); and the dependence on the merged hold path's shape, which must change in one
 place (section 1.2).
 
-**Council points not addressed in this revision** (raised by sol or opus5, still open): the 2000 ms audit
-timeout versus PR #29's 2 s approval confirmation (sol 1, opus5 item 2); `approved` and the `Stuck` rule
-with channel 1024 (opus5 item (d)); the `prev_tail` predecessor choice and the clean-shutdown marker
-(sol 9); the segment-creation collision after a failed directory sync (sol 5); the gap arithmetic when a
-quota refusal happens before sequence assignment (sol 6, now answered by 4A item 3: quota writes no gap);
-the EXT4 magic family (sol 11); the shipper's UID (sol 12); the UID separation check (sol 10); the late
-`Ok` readiness rule (opus5 item (d)). These need a further revision before the note is final.
+**Points that revision 3 left open, and how revision 4 settles each.**
+
+| Point | Settled as |
+|---|---|
+| The 2000 ms audit timeout against the 2 s approval confirmation (`CONFIRM_TIMEOUT` in `hold/mod.rs`) | The approver's confirmation waits for the **Started milestone** (the connection exists and the body stream is first polled), never for the audit ack. A slow audit write can therefore make `approve` return `ApprovedUnconfirmed`, which already exists and claims nothing; the request then ends as `audit_unavailable` or proceeds. Nothing new is added (section 3.2). |
+| `approved`, the `Stuck` state and `channel_capacity` 1024 | `approved` and `forward_started` are enqueued as one pair: both slots are reserved in one step, and if the sink is not `Healthy` or fewer than two gating slots are free, the forward is refused with `audit_unavailable` (section 4.3 rows `Stuck`, `Failed`, channel full). |
+| `prev_tail` predecessor and a clean-shutdown marker | The predecessor is the segment with the newest modification time (ties broken by name). `prev_tail` is informational only; readers order segments by the rule of 7.2, not by `prev_tail`. There is no clean-shutdown marker in stage 1: `prev_tail` is `clean` or `torn` by the parse of the last line (4.5). |
+| Segment creation collision after a failed directory sync | If `O_EXCL` returns `EEXIST` for a segment name this process tried earlier, the sink stays `Failed` until restart. The file is never reopened, renamed or deleted. This is rare, fail-closed, and needs no new naming rule. |
+| Gap arithmetic when a quota refusal happens before a sequence number is assigned | Answered in 4A item 3: the quota writes no gap. |
+| The ext4 magic family | `EXT4_SUPER_MAGIC` (0xEF53) is accepted; it is shared by ext2, ext3 and ext4 and cannot be told apart by `fstatfs` (section 4.1). XFS is accepted. Every other type is refused. |
+| The shipper's UID | A deployment choice, not a setting of the proxy (section 11 item 18). Removed from the design's open points. |
+| The UID separation check | Section 4.8, as written: checked only where the profile already declares the agent UID; otherwise a deployment precondition. Stage 1 adds no config key for it. |
+| The late `Ok` readiness rule | Passthrough readiness for audit is stage 4 (section 10). Stage 1 has no passthrough readiness gate (section 11 item 21). Moved to the named follow-up. |
 
 ## 1. Problem and what exists today
 
@@ -100,16 +108,16 @@ the EXT4 magic family (sol 11); the shipper's UID (sol 12); the UID separation c
 - `docs/design/phase1.md` says the same in its "Audit write failure" row: counted, never refuses,
   durable audit belongs to RFC question 5 [read].
 
-### 1.2 The stage 2 rule in PR #29 (in review)
+### 1.2 The stage 2 rule in PR #29 (merged), and the asynchronous mode of PR #45 (merged)
 
 The settled stage 2 rule is in `docs/design/muse-gated-passthrough.md` sections 3.9 and 5 [read]:
 on held (write) routes a failed `held` or `forward_started` write refuses the request with 503
 `unavailable`, code `audit_unavailable`, sends nothing upstream, and a failed `held` write creates
 no entry and no notification. Allowed reads keep Phase 1's best-effort behaviour.
 
-In the PR #29 branch the mechanism is `AuditSink::try_write_hold` and `try_write_line`, which return
-`io::Result<()>`. `Ok` means `write_all` and `flush` returned `Ok` [read, PR #29 at `e7818ad`,
-`audit_sink.rs`]. Two placements matter for this design [read, PR #29 at `e7818ad`]:
+The mechanism is `AuditSink::try_write_hold` and `try_write_line`, which return `io::Result<()>`. `Ok`
+means `write_all` and `flush` returned `Ok` [read, `origin/main` at `4b98b42`, `audit_sink.rs:70-81`]. Two
+placements matter for this design [read, `origin/main` at `4b98b42`, unchanged since PR #29 at `e7818ad`]:
 
 - The `held` write runs **inside `HoldTable::admit`, under the table lock**, through the `persist`
   closure, after every check passed and before anything changes.
@@ -125,12 +133,21 @@ The consequence for wording: **PR #29 does not write `forward_started` before co
 It writes it after the TCP/TLS connection and before the first request byte.** Section 3.2 defines the
 guarantee on the first request byte for that reason.
 
-Revision 3 changes where the write sits. In a poll-based design, the write cannot wait on the disk inside
+PR #45 adds a second admission path, `HoldTable::admit_async` (`hold/mod.rs:290`), used by
+`passthrough/hold_path/async_mode.rs`: the same `held` write under the table lock (`async_mode.rs:62-70`),
+then a `202` with a poll token, and a driver task that runs the same forward with the same body-poll
+`forward_started` write and the same refusal mapping (`async_mode.rs:270-330`). A failed `held` write is a
+refusal before the `202`. A failed `forward_started` write after the `202` ends the request as the poll
+status `send_failed`, with the audit record `audit_unavailable` (`async_poll.rs:317`). This design covers
+both admission paths (section 3.2).
+
+Revision 3 changed where the write sits. In a poll-based design, the write cannot wait on the disk inside
 the body poll: hyper flushes the buffered request head when a body poll returns `Pending`, so the head
-would leave before the write is durable [read by the council, hyper 1.9.0 `proto/h1/dispatch.rs`, not
-re-read in this revision]. Revision 3 therefore requires the `forward_started` write to move out of
-`HoldTable::claim_start` and `HeldBody::poll_next` to the point before the request is handed to the HTTP
-client (section 4.2). This is a change to PR #29, which is still in review. It is not made here.
+would leave before the write is durable [read by a reviewer, hyper 1.9.0 `proto/h1/dispatch.rs`, not
+re-read in this revision; the order test of stage 1 checks the outcome]. In `fail_closed`, the
+`forward_started` write therefore moves out of `HoldTable::claim_start` and `HeldBody::poll_next` to the
+point before the request is handed to the HTTP client (section 4.2). In `best_effort` it stays where it is.
+This is a change to merged code and is made in stage 1, not here.
 
 That rule is fail-closed in the sense "no record accepted, no write". It is **not durable**: on a
 file, `flush` of a `File` is a no-op in std [read std, `File::flush`] and the bytes sit in the page
@@ -140,8 +157,8 @@ held routes.
 
 Another consequence, independent of this design and worth a review comment on PR #29: its `held`
 record goes to **stdout while the hold-table lock is held**. A blocked stdout pipe therefore already
-stalls admission, approval and drain today [read, PR #29 at `e7818ad`, `admit`]. This note does not
-change PR #29; the comment is raised there.
+stalls admission, approval and drain today [read, `origin/main` at `4b98b42`, `admit`]. `fail_closed` removes
+this wait for the file sink (section 4.2); `best_effort` keeps it, as today.
 
 ### 1.3 What this note adds
 
@@ -236,9 +253,34 @@ No code path in the forward (body poll, connection task, pool) waits on the audi
 starts. Step 3 runs in the request handler before the request is given to the HTTP client, which is the
 only place where a blocking wait cannot leave a request head buffered and flushed behind it.
 
+**Both admission paths.** The rules above apply to the blocking path (`admit`, the approver's call waits
+for the result) and to the asynchronous path of PR #45 (`admit_async`, `202` plus a poll). They differ only
+in how a failure is reported:
+
+| Failure in `fail_closed` | Blocking path | Asynchronous path |
+|---|---|---|
+| `held` not durable | 503 `audit_unavailable`, no entry, no notification | the same 503, **before** any `202` is sent; no entry, no poll token, no notification |
+| `approved` or `forward_started` not durable | 503 `audit_unavailable`, nothing connected or sent; the approver's call returns `AuditUnavailable` (or `ApprovedUnconfirmed` if the 2 s confirmation ran out first) | poll status `send_failed`, the audit record `audit_unavailable`; nothing connected or sent. The poll body keeps its two fields (`status`, `request_id`) |
+| Connection refused after `forward_started` was made durable | `connect_failed` record, 503, approver `ConnectFailed` | `connect_failed` record, poll status `send_failed` |
+
+**The Started milestone is separate from the record.** In `best_effort` nothing changes: `forward_started`
+is written at the first poll of the body stream, after the connect, and the existing logic stays as it is.
+In `fail_closed` the record is written earlier, before the connect, and the **Started milestone keeps its
+meaning**: the connection exists and the body stream was first polled. The handler's result mapping keys on
+that milestone, not on the record. So a refused connect in `fail_closed` leaves `forward_started` followed by
+`connect_failed`, with nothing sent. A reader treats a terminal `connect_failed` after `forward_started` as
+"not sent" (7.2); a `forward_started` with no terminal record stays "authorized, possibly sent" (7.3). The
+approver's confirmation waits for the Started milestone (or the failure), never for the audit ack.
+
+**Held requests while the sink is down.** Entries that already have a durable `held` stay `Pending`: they
+are not dropped. Their deny, expiry and abandon records are non-waiting (4.7) and are counted if lost. An
+approval during the outage reaches the `approved` enqueue, which is refused at once (4.3), so the request
+ends as `audit_unavailable` with nothing sent, and the requester must submit it again after recovery. No
+request is queued for later delivery.
+
 | | `best_effort` (default) | `fail_closed` (stage 1: held writes) |
 |---|---|---|
-| Passthrough held write (PR #29, in review) | PR #29's rule as written: `held` and `forward_started` must be written and flushed (`Ok`), otherwise 503 `audit_unavailable`. Not durable. `approved` is best effort | Same refusals, same wire (section 9.1), but "written" means durable (section 4.1). `approved` is required: it is enqueued before the forward and covered by the ack of `forward_started` |
+| Passthrough held write (PR #29, merged) | PR #29's rule as written: `held` and `forward_started` must be written and flushed (`Ok`), otherwise 503 `audit_unavailable`. Not durable. `approved` is best effort | Same refusals, same wire (section 9.1), but "written" means durable (section 4.1). `approved` is required: it is enqueued before the forward and covered by the ack of `forward_started` |
 | Passthrough read, sidecar request | One record after the fact. A write failure is counted. Never refused for audit reasons | **Unchanged in stage 1.** Not covered by the guarantee. Gated in stage 3 only if the owner accepts (open question 1) |
 | Refusal (deny, `unavailable`, ...) | One record at refusal time, best effort | One record at refusal time on the non-waiting path. If it cannot be written the refusal stands and the failure is counted |
 | Sink | stdout or file, no durability claim | held-route records to the file, on supported local Linux storage (4.1). Other records stay on stdout (3.3) and carry no durability claim |
@@ -274,7 +316,7 @@ section 11 item 20).
 | `held` (PR #29) | passthrough held write | before the entry becomes visible (reserve, persist, commit, 4.2) | **yes** | 503 `audit_unavailable`, no entry, no notification [read, PR #29] |
 | `approved` (PR #29) | passthrough held write | when the waiting handler sees the approval, enqueued immediately before `forward_started` | **yes, decided** (open question 2): durable by the ack of `forward_started` | refuse `audit_unavailable`, nothing sent, approver is told `audit_unavailable` (the result code exists in PR #29) |
 | `forward_started` (PR #29) | passthrough held write | after the claim check, **before the connect and before any request byte** (3.2, 4.2) | **yes** | 503 `audit_unavailable`, no connection, nothing sent |
-| `denied`, `expired`, `abandoned`, `superseded`, `dropped_on_reload`, `abandoned_after_approve`, `connect_failed` (PR #29) | held write | at the transition. In every one of them nothing was sent | no, **after** (non-waiting) | counted. The reader concludes "not sent" from the absence of `forward_started` (7.3) |
+| `denied`, `expired`, `abandoned`, `superseded`, `dropped_on_reload`, `abandoned_after_approve`, `connect_failed` (PR #29) | held write | at the transition. In every one of them nothing was sent | no, **after** (non-waiting) | counted. The reader concludes "not sent" from the absence of `forward_started`, or, in `fail_closed`, from a terminal `connect_failed` that follows it (3.2, 7.2) |
 | `completed` (PR #29) | held write | when the response body ends | no, **after** | counted |
 | `audit_unavailable` (PR #29 transition) | held write | when a gating write failed | no, **after**, non-waiting. The sink is probably down | counted |
 | `notify_failed` (PR #29) | held write | when the notifier fails | no | counted |
@@ -455,7 +497,8 @@ its own reservation, and duplicates are resolved at commit, in commit order [A].
 *Forward claim.*
 
 1. Under the lock: `closed` check, the policy look, and mark the entry `Claiming`. Release the lock.
-2. Outside the lock: enqueue `forward_started` and await the durable ack. The handler does this **before it
+2. Outside the lock: enqueue `approved` and `forward_started` as one pair (both slots reserved in one step; if
+   the sink is not `Healthy` or fewer than two gating slots are free, refuse at once), and await the durable ack of the second. The handler does this **before it
    opens any connection and before it gives the request to the HTTP client**. Nothing else in the forward
    path waits on the sink.
 3. Under the lock: if the table was closed or the policy changed while waiting, **do not connect and do not
@@ -738,7 +781,7 @@ request with a new `request_id`; nothing in the log links the two.
   at `e7818ad`]. The requests refused before that point (`cooldown`, `identity_cap`, `table_full`,
   `shutdown`) have no hold id, so their non-waiting `deny` record has no join key in stage 1. That is
   accepted: those records carry route and identity and are counted.
-- **After PR #29 merges** (stage 3), one id is minted at handler entry, before policy, and is used as the
+- **In stage 3**, one id is minted at handler entry, before policy, and is used as the
   hold entry id, so refusals also carry it and `decision`/`outcome` records of non-held requests join. It
   is a small change in `admit`'s signature, made after the merge, not inside the PR. Not blocking PR #29.
 - `decision` and `outcome` of one request (stage 3) share `request_id`. A `deny` is one record with its
@@ -765,7 +808,7 @@ revision's sentence "no field is a free-form string from the request" was false.
 | `identity` | request kinds | identity **name** from config | config. **Sensitive: names a principal. OWNER APPROVED DEFAULT (2026-11-19), section 11** |
 | `session`, `generation` | request kinds | session id and generation, as today | proxy |
 | `route`, `method` | request kinds | route name from config, HTTP method (a known method, else `other`) | config |
-| `path` | request kinds | **request-derived.** Route-relative, query and fragment dropped, `webhooks`/`interactions` token segments replaced by `<redacted>` (PR #29's `redact_path`, in review), truncated to 256 bytes with a marker. JSON-escaped by the serializer. **Sensitive: a path segment can still carry caller data.** OWNER APPROVED DEFAULT (2026-11-19), section 11. The redacted, bounded form is the default | request |
+| `path` | request kinds | **request-derived.** Route-relative, query and fragment dropped, `webhooks`/`interactions` token segments replaced by `<redacted>` (PR #29's `redact_path`), truncated to 256 bytes with a marker. JSON-escaped by the serializer. **Sensitive: a path segment can still carry caller data.** OWNER APPROVED DEFAULT (2026-11-19), section 11. The redacted, bounded form is the default | request |
 | `aws_target` | request kinds | **the one reviewed header-value exception.** The `X-Amz-Target` value, as today, truncated to 128 bytes with a marker, JSON-escaped. It is a request header value; it is allowed because the AWS dialect needs it to identify the operation | request |
 | `decision`, `code`, `status`, `duration_ms`, `bytes_sent` | request kinds | as today | proxy |
 | `digest` | held kinds (PR #29) | **Sensitive.** Hex sha256 of the credential-blind outbound request digest, which includes a body-derived part. A full digest lets someone with the log test guesses against a low-entropy body offline. OWNER APPROVED DEFAULT (2026-11-19), section 11: the first 12 hex characters only, or omitted if the owner prefers | request-derived |
@@ -846,6 +889,9 @@ Records are numbered here as the proxy sees them: D = the gating record (`held`/
   `start` records' `ts_ms`, and treat any wall-clock comparison as informational (7.4).
 - A `seq` discontinuity inside a boot with no `gap` covering it is a **gap**: records may be missing
   between those sequence numbers.
+- In `fail_closed` a held write whose last record is `connect_failed` after `forward_started` was **not**
+  sent: the connect was refused before any byte (3.2). If that terminal record is missing, the case is
+  "authorized, possibly sent".
 - A decision with no outcome and no `gap` is "authorized, possibly sent". A held write with
   `forward_started` and no terminal record is the same. Do not infer "failed" from a missing outcome.
 - An unparsable line is skipped and counted. It is either a torn tail (7.1, `prev_tail = "torn"`) or
@@ -959,7 +1005,7 @@ gate uses [read netguard.rs]); otherwise unchanged. The sidecar's readiness beco
 
 ### 9.1 The refusal on the wire [DECIDED]
 
-`audit_unavailable` is already specified for held routes in PR #29 (in review) [read]. Main has no such
+`audit_unavailable` is already specified for held routes in PR #29 (merged) [read]. Main has no such
 code [read: no `AuditUnavailable` in `error.rs` on `origin/main`]. This design **keeps PR #29's exact
 refusal** and adds nothing to it:
 
@@ -969,7 +1015,7 @@ refusal** and adds nothing to it:
   sent upstream.** A failed `held` write creates no entry and no notification.
 - Sidecar pipeline (stage 3 only): HTTP **503**, `Code::AuditUnavailable` rendered by `render(code, shape)`
   in the route's dialect [read main `error.rs`]: generic `{"error":"audit_unavailable","message":"the audit
-  log is unavailable"}` (the message string from PR #29's `Code::message`, in review) or the AWS shape
+  log is unavailable"}` (the message string from PR #29's `Code::message`) or the AWS shape
   `{"__type":"AccessDeniedException","message":"auth-proxy: audit_unavailable: ..."}`. The code table in
   `phase1.md` gets one row, 503, route's dialect, logged at `error`, rate limited, like `broker_unavailable`.
 - No `Retry-After` is invented: main sets none today [read, no match in `ap-core`/`pipeline.rs`].
@@ -982,7 +1028,7 @@ refusal** and adds nothing to it:
 
 | Class | `best_effort` | `fail_closed`, stage 1 | `fail_closed`, stage 3 (if accepted) |
 |---|---|---|---|
-| Held write (PR #29, in review) | refused when `held` or `forward_started` cannot be written and flushed | same refusals, durable. `approved` required | same |
+| Held write (PR #29, merged) | refused when `held` or `forward_started` cannot be written and flushed | same refusals, durable. `approved` required | same |
 | Sidecar request (swap) | never refused for audit | unchanged, not covered | refused before swap and before the request is handed to the client when `decision` is not durable |
 | Passthrough read | never refused for audit | unchanged, not covered | refused when `decision` is not durable (open question 1) |
 | Refusals | audited, never changed | held-route refusals audited on the non-waiting path, other refusals on stdout as today. Never changed, and a refusal is not turned into `audit_unavailable` because its record failed | same |
@@ -1045,10 +1091,11 @@ fault is hard to produce for them. Real kernel faults are used only where they a
 
 ### Stage 0: this note
 
-Review. No code. Revision 2 answers the first review; **a re-review of this revision is required before
+Review. No code. Revision 4 settles the open points of revision 3 and covers both admission paths;
+**owner approval of this note, including the stage 3 statement under "Closure of #32", is required before
 any implementation.**
 
-### Stage 1: durable fail-closed for held writes (after PR #29 merges)
+### Stage 1: durable fail-closed for held writes
 
 The smallest honest first version. In: a secure file sink (4.2) with the file-level checks, `sync_data` per
 record, a bounded dedicated writer, durable `held`, `approved` and `forward_started` with the reserve /
@@ -1058,9 +1105,12 @@ placement of 3.3 (the file holds held-route records only), the non-waiting share
 for held-route records. Out, deferred: rotation inside a boot (`max_segment_bytes`), group commit,
 heartbeat, hash chain, the admin socket and rich metrics, gating of reads and the sidecar.
 
-Changes to PR #29 that stage 1 needs, listed here so the PR #29 author can see them: move the
-`forward_started` write from `claim_start` / `HeldBody::poll_next` to before the request is handed to the
-HTTP client, and keep `approved` on the path of 4.2. Under `best_effort` the refusal rule is unchanged.
+Changes to the merged hold path that stage 1 needs: in `fail_closed` only, move the `forward_started`
+write from `claim_start` / `HeldBody::poll_next` to before the request is handed to the HTTP client, in both
+the blocking and the asynchronous path (3.2), keep the Started milestone where it is, and keep `approved` on
+the path of 4.2. Under `best_effort` the refusal rule and the write position are unchanged. Stage 1 also
+adds the `phase1.md` "Audit write failure" row and a README paragraph (default best effort, held-route rule,
+where this mode is described).
 
 Tests, in this order:
 
@@ -1082,20 +1132,24 @@ Tests, in this order:
 3. **Segments:** `O_EXCL` creation, directory sync before the first record, a new segment per boot, a
    `prev_tail = torn` after a killed boot, an old file never opened for write, crash injected after each
    namespace step with restart discovery of every acknowledged record.
-4. **Hold table integration:** with a blocked sink, `approve`, other admissions, `list` and `drain` all
+4. **Hold table integration (blocking and asynchronous path, both):** with a blocked sink, `approve`, other admissions, `list` and `drain` all
    finish within bounds while a `held` write waits (the lock is free); `Reserved` and `Claiming` entries
    are invisible to approve, reload and supersede; a cancelled handler releases its reservation;
    shutdown between persist and commit rolls back with `abandoned`.
-5. **Request refusals** (only after item 4): the exact status, `X-AP-Decision` and body of 9.1; the mock
+5. **Request refusals** (only after item 4; each case runs on the blocking path and on the asynchronous
+   path): the exact status, `X-AP-Decision` and body of 9.1; the mock
    upstream records **zero request bytes and zero connections** for every failure of item 2 and for every
    refusal of this item, because every audit failure in this design happens before the connect (4.2 step 3).
    A failed `held` creates no entry and no notification; a failed `approved` enqueue refuses the forward; a
    failed `forward_started` opens no connection and sends nothing; the refused request's non-waiting record
-   is attempted.
+   is attempted. On the asynchronous path a failed `held` is a 503 with no `202` and no poll token, and a
+   failed `approved` or `forward_started` ends as poll status `send_failed` with an `audit_unavailable`
+   record. A refused connect in `fail_closed` gives `forward_started` then `connect_failed` and, by path:
+   poll `send_failed`, or approver `ConnectFailed`.
 6. **Order test:** the seam backend and the mock upstream stamp one shared counter; assert
    `sync(held) < entry visible`, `sync(approved) and sync(forward_started) < TCP accept at the mock upstream`,
-   and `TCP accept < first request byte accepted by the mock upstream`. The connect **must not** precede
-   `forward_started`. A file-level check that the line is *visible* proves only that it was written, not
+   and `TCP accept < first request byte accepted by the mock upstream`, on both paths. The connect **must
+   not** precede `forward_started`. A file-level check that the line is *visible* proves only that it was written, not
    synced, and is not used for this assertion.
 7. **Hostile load:** a sustained flood of requests, denies and oversized paths with the sink failing
    and with the sink healthy. Assert: memory stays under `channel_capacity * max_record_bytes` plus a
@@ -1114,32 +1168,44 @@ Tests, in this order:
 10. **Measurement:** added latency of `per_record` on the stated Linux disk (filesystem, device, kernel),
    reported in the PR, no threshold promised. This is the number that decides whether stage 2 is needed.
 
-### Stage 2: group commit and rotation inside a boot
+### Stage 2 (named follow-up, not part of #32's closure): group commit and rotation inside a boot
 
 Only if the Linux measurement shows 250 syncs per second is not enough, and for rotation when a boot's
 volume requires it. Tests: `group_commit` with a delayed sync at the seam (all wait, none acked early,
 one sync serves the batch, count syncs); rotation crash injected after each namespace step, concurrent
 load during rotation, creation failure keeps appending to the old segment with a true name.
 
-### Stage 3: gate every forwarded request, and one request id per request
+### Stage 3 (named follow-up unless the owner keeps it in #32, see "Closure of #32"): gate every forwarded request, and one request id per request
 
-Only if the owner accepts open question 1. Request id at handler entry used as the hold id (after PR #29
-merges), `decision` before the swap and before the request is handed to the client, the sidecar
+Only if the owner accepts open question 1. Request id at handler entry used as the hold id, `decision` before the swap and before the request is handed to the client, the sidecar
 `audit_unavailable` rendering in both dialects, the envelope fields in `fail_closed`. Tests: zero upstream
 contacts and no swap on every failure; the order test of stage 1 for `decision`; both dialects' bodies; a
 stream already forwarded is not aborted when only its outcome fails; throughput coupling (a burst of reads
 does not starve held writes).
 
-### Stage 4: heartbeat, metrics endpoint, readiness for passthrough
+### Stage 4 (named follow-up): heartbeat, metrics endpoint, readiness for passthrough
 
 `/admin/v1/audit` on a local Unix socket, the readiness composition of 8.3 including the sidecar's
 netfilter-and-audit rule, optional heartbeat. Tests: readiness 503 while unhealthy and 200 after the
 `gap` and the recovery rule; `--check-ready` exit codes; the approval plane stays reachable while
 unhealthy; the metrics output is free of the canary.
 
-### Stage 5 (optional): hash chain (6.3)
+### Stage 5 (optional follow-up, a non-goal of #32): hash chain (6.3)
 
 Only on the owner's request.
+
+### Closure of #32
+
+#32 closes when **stage 1** is merged: the held-write path, `per_record`, the file sink, the tests of stage 1
+(blocking and asynchronous path), the `phase1.md` row and the README paragraph. Stages 2, 4 and 5 are named
+follow-ups and are not checkboxes of #32: stage 2 depends on a measurement, stage 4 is operational polish, and
+stage 5 is optional.
+
+**Owner statement needed (stage 3).** #32's text gates every request, and the approved scope (section 11
+item 1) gates held writes only. Recommended: re-scope #32 to held writes and open a named follow-up issue for
+stage 3 (reads and the sidecar). The alternative is to keep both pipelines in #32, which moves stage 3 into the
+closure set and adds the shared-writer and read-volume risks of section 11 item 20. This note proceeds with
+the recommendation until the owner says otherwise.
 
 ### Acceptance criteria of #32, mapped
 
@@ -1154,7 +1220,7 @@ Only on the owner's request.
 | forwarded stream not aborted when only the outcome fails | 3 |
 | stdout or `fsync = none` rejected, exit 2 | 1 |
 | latency measurement on a stated disk | 1 (per_record), 2 (group_commit) |
-| `phase1.md` row and README updated | with the code, not in this note |
+| `phase1.md` row and README updated | 1 (with the code, not in this note) |
 
 ## 11. Decisions and deployment choices
 
@@ -1242,12 +1308,16 @@ already uses it. The owner can still replace any one without changing the rest o
 
 ## 12. Evidence and method
 
+- Revision 4: read again on `origin/main` at `4b98b42`: `audit_sink.rs`, `passthrough/hold_path.rs`
+  (`HeldBody::poll_next`, the result mapping after `send`), `passthrough/hold_path/async_mode.rs`, `hold/mod.rs`
+  (`admit`, `admit_async`, `claim_start`, `CONFIRM_TIMEOUT`), `async_poll.rs`. The placements of `held` and
+  `forward_started` match the revision 2 reading of PR #29. PR #45 adds the asynchronous path (section 1.2).
 - Code read on `origin/main` at `3878421`: `crates/ap-core/src/audit.rs`,
   `crates/ap-proxy/src/audit_sink.rs`, `pipeline.rs`, `passthrough.rs`, `netguard.rs`,
   `session_http.rs`, `admin_http.rs`, `probe.rs`, `evidence.rs`, `lib.rs`, `ap-core/src/error.rs`, `Cargo.toml`.
 - Docs read: `docs/design/phase1.md` audit sections, `docs/design/muse-gated-passthrough.md` sections 3.9
   and 5 (on `origin/main`; also on `origin/feat/muse-stage2`).
-- PR #29 (in review, **moves**): first read with `git show origin/feat/muse-stage2:<path>` at `6f3e678`
+- PR #29 (read while in review, now merged): first read with `git show origin/feat/muse-stage2:<path>` at `6f3e678`
   (`audit_sink.rs`, `outcome.rs`, `hold/mod.rs`, `passthrough/hold_path.rs`, and `git diff
   origin/main...origin/feat/muse-stage2 -- crates/ap-core/src/audit.rs`). **Re-read at `e7818ad`** for the
   points this revision relies on: `HoldTable::admit` runs the `persist` closure (the `held` write) under the
@@ -1266,8 +1336,7 @@ already uses it. The owner can still replace any one without changing the rest o
 - Review feedback incorporated in revision 2: the action boundary, supported storage, file security, the
   blocked-writer state machine, immutable segments, secrecy, reader conclusions, readiness, test order,
   the disk and DoS bound, and a smaller first stage.
-- Revision 3 (second council review, opus5 blockers 1 to 3): the hyper behaviour behind blocker 1 is the
-  council's reading of hyper 1.9.0 `proto/h1/dispatch.rs` (poll_loop calls poll_write, then poll_flush, and a
+- Revision 3 (second review, blockers 1 to 3): the hyper behaviour behind blocker 1 is a reviewer's reading of hyper 1.9.0 `proto/h1/dispatch.rs` (poll_loop calls poll_write, then poll_flush, and a
   Pending body poll leaves the buffered head to be flushed). It was not re-read in this revision. The
   `forward_started` placement, the quota latch, the stage-1 placement and the file-level checks are design
   decisions in this note, not measurements.

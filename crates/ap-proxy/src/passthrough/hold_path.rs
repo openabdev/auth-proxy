@@ -30,11 +30,13 @@ use http::{header, HeaderMap, HeaderValue};
 use tokio::sync::{oneshot, Notify};
 
 use super::{
-    audited, refusal_response, refuse, refuse_unread, ConnAbort, Drain, End, PtApp, Trail,
+    audited, refusal_response, refuse_held as refuse, refuse_unread_held as refuse_unread,
+    ConnAbort, Drain, End, PtApp, Trail,
 };
 use super::{Code, Duration, Instant, Response, StreamAudit};
 
 mod async_mode;
+mod durable;
 use crate::forward::{self, BufferError};
 use crate::hold::{Admission, CallbackAction, Confirm, ConfirmTx, Decision, HeldRequest, Upstream};
 use crate::notify::poll::callback_data;
@@ -133,7 +135,7 @@ fn announce(app: &Arc<PtApp>, ctx: &Ctx, held: &crate::hold::Held) {
         )
         .await;
         if !matches!(sent, Ok(Ok(()))) {
-            app.audit.write_hold(&ctx.rec(
+            app.hold_record(&ctx.rec(
                 &id,
                 &digest,
                 "notify_failed",
@@ -241,7 +243,7 @@ impl Guard {
         code: Option<&str>,
         status: Option<u16>,
     ) {
-        self.app.audit.write_hold(&self.ctx.rec(
+        self.app.hold_record(&self.ctx.rec(
             &self.id,
             &self.digest,
             transition,
@@ -539,12 +541,16 @@ pub(super) async fn run(r: Request<'_>) -> Result<Response<Body>, ConnAbort> {
     }
 
     // 6. Admission. The `held` record is written under the table lock, before anything changes.
-    let admission = app.hold.admit(identity, Arc::clone(&req), |id, digest| {
-        let mut rec = ctx.rec(id, digest, "held", None, None, None);
-        rec.upstream = Some(req.upstream.authority());
-        rec.policy_generation = Some(req.generation);
-        app.audit.try_write_hold(&rec)
-    });
+    let admission = match app.durable.clone() {
+        // `fail_closed`: reserve, persist `held` with no lock held, commit (design 4.2).
+        Some(d) => durable::admit(&app, &d, &ctx, identity, &req, false).await,
+        None => app.hold.admit(identity, Arc::clone(&req), |id, digest| {
+            let mut rec = ctx.rec(id, digest, "held", None, None, None);
+            rec.upstream = Some(req.upstream.authority());
+            rec.policy_generation = Some(req.generation);
+            app.audit.try_write_hold(&rec)
+        }),
+    };
     let held = match admission {
         Admission::Refused(code) => return Ok(refuse(&app, &trail, code)),
         Admission::Held(h) => h,

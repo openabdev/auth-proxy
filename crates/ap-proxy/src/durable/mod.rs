@@ -253,6 +253,11 @@ impl DurableSink {
         });
     }
 
+    /// Count a record that could not be built or queued, so it is visible in the counters (4.7).
+    pub fn count_dropped(&self) {
+        self.shared.count_non_waiting_drop();
+    }
+
     /// Queue a `deny` record of the held route (4A item 2). Denies pass through a token bucket
     /// (200 per second, burst 400); past it they are counted, and one `deny_rate_limited` record
     /// with the count is written at most once per second. The summary is written by the next

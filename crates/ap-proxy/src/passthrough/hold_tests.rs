@@ -51,6 +51,10 @@ mod async_tests;
 #[path = "golden_flow_tests.rs"]
 mod golden_flow_tests;
 
+// `fail_closed`: the durable hold path on both admission paths.
+#[path = "durable_tests.rs"]
+mod durable_tests;
+
 // ---------------------------------------------------------------- mock upstreams
 
 #[derive(Clone, Debug)]
@@ -270,6 +274,8 @@ struct Opts {
     notifier: Option<Arc<MockNotifier>>,
     /// Telegram buttons mode: the view link and the buttons.
     buttons: bool,
+    /// The durable sink of `audit.mode = "fail_closed"`.
+    durable: Option<Arc<crate::durable::DurableSink>>,
 }
 
 impl Default for Opts {
@@ -289,6 +295,7 @@ impl Default for Opts {
             sink: None,
             notifier: None,
             buttons: false,
+            durable: None,
         }
     }
 }
@@ -387,6 +394,9 @@ path_patterns = ["/hold/*"]
             client,
             o.limits,
         );
+        if let Some(d) = o.durable {
+            PtApp::set_durable(&mut app, d);
+        }
         if let Some(n) = &o.notifier {
             let view = o.buttons.then_some(VIEW_BASE);
             PtApp::set_notifier(&mut app, n.clone(), NOTIFY_BASE, view);

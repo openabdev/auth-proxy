@@ -1244,11 +1244,15 @@ async fn the_canary_is_in_no_sink_file_no_stderr_line_and_no_health_text() {
         p.write_timeout = Duration::from_millis(200);
         p.retry = Duration::from_millis(20);
         let sink = DurableSink::start(Box::new(fs.clone()), p, notice).expect("sink starts");
-        let mut o = Opts::default();
-        o.durable = Some(Arc::clone(&sink));
-        if async_mode {
-            o.route_extra = ASYNC_MODE.to_string();
-        }
+        let o = Opts {
+            durable: Some(Arc::clone(&sink)),
+            route_extra: if async_mode {
+                ASYNC_MODE.to_string()
+            } else {
+                String::new()
+            },
+            ..Opts::default()
+        };
         let d = Dt {
             t: Ht::with("durable-canary", &mock.up, o).await,
             fs: fs.clone(),
@@ -1306,11 +1310,15 @@ async fn the_canary_is_in_no_sink_file_no_stderr_line_and_no_health_text() {
             }),
         )
         .expect("quota sink starts");
-        let mut o2 = Opts::default();
-        o2.durable = Some(Arc::clone(&sink2));
-        if async_mode {
-            o2.route_extra = ASYNC_MODE.to_string();
-        }
+        let o2 = Opts {
+            durable: Some(Arc::clone(&sink2)),
+            route_extra: if async_mode {
+                ASYNC_MODE.to_string()
+            } else {
+                String::new()
+            },
+            ..Opts::default()
+        };
         let d2 = Dt {
             t: Ht::with("durable-canary-quota", &mock.up, o2).await,
             fs: fs2.clone(),

@@ -155,7 +155,7 @@ cache until the kernel writes them [I]. A power loss or a kernel panic after `Ok
 `forward_started` record for a write that already reached the upstream. The rule also covers only
 held routes.
 
-Another consequence, independent of this design and worth a review comment on PR #29: its `held`
+Another consequence, independent of this design: PR #29's `held`
 record goes to **stdout while the hold-table lock is held**. A blocked stdout pipe therefore already
 stalls admission, approval and drain today [read, `origin/main` at `4b98b42`, `admit`]. `fail_closed` removes
 this wait for the file sink (section 4.2); `best_effort` keeps it, as today.
@@ -260,7 +260,7 @@ in how a failure is reported:
 | Failure in `fail_closed` | Blocking path | Asynchronous path |
 |---|---|---|
 | `held` not durable | 503 `audit_unavailable`, no entry, no notification | the same 503, **before** any `202` is sent; no entry, no poll token, no notification |
-| `approved` or `forward_started` not durable | 503 `audit_unavailable`, nothing connected or sent; the approver's call returns `AuditUnavailable` (or `ApprovedUnconfirmed` if the 2 s confirmation ran out first) | poll status `send_failed`, the audit record `audit_unavailable`; nothing connected or sent. The poll body keeps its two fields (`status`, `request_id`) |
+| `approved` or `forward_started` not durable | 503 `audit_unavailable`, nothing connected or sent; the approver's call returns `AuditUnavailable` (or `ApprovedUnconfirmed` if the 2 s confirmation ran out first) | poll status `send_failed`, the audit record `audit_unavailable`; nothing connected or sent; the approver's call returns `AuditUnavailable` on this path too (or `ApprovedUnconfirmed` if the 2 s confirmation ran out first). The poll body keeps its two fields (`status`, `request_id`) |
 | Connection refused after `forward_started` was made durable | `connect_failed` record, 503, approver `ConnectFailed` | `connect_failed` record, poll status `send_failed` |
 
 **The Started milestone is separate from the record.** In `best_effort` nothing changes: `forward_started`
@@ -783,7 +783,7 @@ request with a new `request_id`; nothing in the log links the two.
   accepted: those records carry route and identity and are counted.
 - **In stage 3**, one id is minted at handler entry, before policy, and is used as the
   hold entry id, so refusals also carry it and `decision`/`outcome` records of non-held requests join. It
-  is a small change in `admit`'s signature, made after the merge, not inside the PR. Not blocking PR #29.
+  is a small change in `admit`'s signature, made after the merge, not inside the PR.
 - `decision` and `outcome` of one request (stage 3) share `request_id`. A `deny` is one record with its
   own id.
 - Superseded requests (PR #29): the older entry's records keep its own request id. How the `superseded`
@@ -1005,8 +1005,8 @@ gate uses [read netguard.rs]); otherwise unchanged. The sidecar's readiness beco
 
 ### 9.1 The refusal on the wire [DECIDED]
 
-`audit_unavailable` is already specified for held routes in PR #29 (merged) [read]. Main has no such
-code [read: no `AuditUnavailable` in `error.rs` on `origin/main`]. This design **keeps PR #29's exact
+`audit_unavailable` is already specified for held routes in PR #29 (merged) [read]. Main already has
+the code [read: `Code::AuditUnavailable` in `crates/ap-core/src/error.rs`, rendered 503 `audit_unavailable` in `outcome.rs`]. This design **keeps PR #29's exact
 refusal** and adds nothing to it:
 
 - Passthrough pipeline: HTTP **503**, header `X-AP-Decision: unavailable`, `Content-Type:

@@ -14,6 +14,7 @@
 
 pub mod digest;
 pub mod entry;
+mod reserve;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -32,6 +33,7 @@ pub use entry::{
     Decision, DenyResult, HeldRequest, State, Upstream, View, ViewContent, ViewHeader,
 };
 use entry::{Done, Entry};
+pub use reserve::{Claim, ClaimRefusal, Reservation};
 
 /// How long an approve call waits for the handler's confirmation (design 3.4 step 8).
 pub const CONFIRM_TIMEOUT: Duration = Duration::from_secs(2);
@@ -105,6 +107,11 @@ struct Inner {
     closed: bool,
     /// Next admission sequence number.
     next_seq: u64,
+    /// Reservations of `fail_closed` admission (id to identity): counted toward the caps, never
+    /// visible as entries.
+    reserved: HashMap<String, String>,
+    /// Open forward claims of `fail_closed`.
+    claiming: usize,
 }
 
 impl Inner {
@@ -134,6 +141,8 @@ pub struct Table {
     limits: Limits,
     fingerprinter: digest::Fingerprinter,
     inner: Mutex<Inner>,
+    /// Woken when the last open claim ends, for `wait_claims`.
+    claims_idle: tokio::sync::Notify,
 }
 
 impl fmt::Debug for Table {
@@ -157,7 +166,10 @@ impl Table {
                 cooldown: HashMap::new(),
                 closed: false,
                 next_seq: 0,
+                reserved: HashMap::new(),
+                claiming: 0,
             }),
+            claims_idle: tokio::sync::Notify::new(),
         }
     }
 

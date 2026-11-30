@@ -6,6 +6,7 @@
 pub mod backend;
 pub mod failpoints;
 pub mod fs;
+pub mod record;
 
 // A test fixture: not every knob is used by every test.
 #[cfg(test)]

@@ -145,6 +145,15 @@ approved and forwarded again), protection against Muse itself, a measured end-to
 real front, or a measured disconnect signal through the front. See `docs/runbooks/muse-stage2.md`
 and `docs/design/muse-gated-passthrough.md`.
 
+Audit durability. By default (`audit.mode = "best_effort"`) audit lines go to stdout, and on held routes a failed
+`held` or `forward_started` write refuses the request with 503 `audit_unavailable` before anything is sent. The
+opt-in `[audit] mode = "fail_closed"` (`sink = "file"`, `dir`, `fsync = "per_record"`) writes the held-route
+records (`held`, `approved`, `forward_started` and the terminal records) to a secure file sink and fsyncs each
+one. `approved` and `forward_started` are durable before the upstream connection is opened, a full or failing disk
+refuses held writes with the same 503 and recovers into a new segment with a `gap` record, and a quota
+(`max_total_bytes`) latches until restart. Stage 1 covers held routes only: reads and the sidecar stay on stdout.
+Start-up refuses an unsafe directory with exit code 2. See `docs/design/durable-audit.md`.
+
 ## Features
 
 Implemented and tested in Phase 1:

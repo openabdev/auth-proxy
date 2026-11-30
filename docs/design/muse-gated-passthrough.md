@@ -709,6 +709,10 @@ passthrough mode adds fields and transitions, and keeps that property:
   `audit_unavailable`, nothing sent upstream; a failed `held` write also creates no entry and no
   notification), so no write executes without a record. This reverses the earlier cut of the
   fallible-sink requirement for writes only.
+  With the opt-in `audit.mode = "fail_closed"` the held-route records are fsynced to a file, `approved`
+  and `forward_started` are durable before the connection to the upstream is opened, and every audit
+  failure refuses before any byte is sent; see `docs/design/durable-audit.md`. The default stays
+  `best_effort`, unchanged.
 
 ## 4. Trust model changes (open points b and c)
 

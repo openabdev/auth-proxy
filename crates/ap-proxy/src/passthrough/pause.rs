@@ -78,6 +78,7 @@ pub struct Pause {
     after_approve: Mutex<Option<Arc<Gate>>>,
     between_milestones: Mutex<Option<Arc<Gate>>>,
     in_claim: Mutex<Option<Arc<Gate>>>,
+    claiming: Mutex<Option<Arc<Gate>>>,
     after_approve_ms: AtomicU64,
 }
 
@@ -111,6 +112,21 @@ impl Pause {
     pub fn set_in_claim(&self, gate: Arc<Gate>) {
         if let Ok(mut g) = self.in_claim.lock() {
             *g = Some(gate);
+        }
+    }
+
+    /// Hold the handler of `fail_closed` after the claim is marked and before `approved` and
+    /// `forward_started` are enqueued. The wait is an `.await`: no lock is held.
+    pub fn set_claiming(&self, gate: Arc<Gate>) {
+        if let Ok(mut g) = self.claiming.lock() {
+            *g = Some(gate);
+        }
+    }
+
+    pub(super) async fn claiming(&self) {
+        let gate = self.claiming.lock().ok().and_then(|g| g.clone());
+        if let Some(g) = gate {
+            g.pass_async().await;
         }
     }
 

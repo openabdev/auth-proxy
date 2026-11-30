@@ -71,3 +71,121 @@ pub(super) async fn admit(
         }
     }
 }
+
+/// Why the forward claim of `fail_closed` refused. Nothing was connected or sent in any case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Refusal {
+    /// `approved` or `forward_started` is not durable, or could not be queued.
+    Audit,
+    /// The table was closed. `after_persist`: `forward_started` is already durable, so the
+    /// reader needs a terminal `claim_aborted`.
+    Shutdown { after_persist: bool },
+    /// The policy no longer holds the request (same meaning of `after_persist`).
+    Policy { after_persist: bool },
+}
+
+/// The forward claim (design 4.2). In order: mark the claim under the table lock (closed check and
+/// the policy look), enqueue `approved` and `forward_started` as one pair and wait for the ack of
+/// the second with no lock held, then close the claim under the lock (closed and policy again).
+/// Only `Ok` allows the caller to build the request and hand it to the HTTP client, so no
+/// connection is opened and no request byte is sent before both records are durable.
+pub(super) async fn claim(
+    app: &Arc<PtApp>,
+    sink: &Arc<DurableSink>,
+    guard: &Guard,
+    req: &Arc<HeldRequest>,
+    approver: &str,
+) -> Result<(), Refusal> {
+    let identity = guard.ctx.identity.as_str();
+    let claim = app
+        .hold
+        .claim_begin(|| app.still_holds(identity, req))
+        .map_err(|r| match r {
+            crate::hold::ClaimRefusal::Closed => Refusal::Shutdown {
+                after_persist: false,
+            },
+            crate::hold::ClaimRefusal::Policy => Refusal::Policy {
+                after_persist: false,
+            },
+        })?;
+    #[cfg(any(test, feature = "matrix-upstream"))]
+    app.pause.claiming().await;
+    let approved = guard.ctx.rec(
+        &guard.id,
+        &guard.digest,
+        "approved",
+        Some(approver),
+        None,
+        None,
+    );
+    let started = guard.ctx.rec(
+        &guard.id,
+        &guard.digest,
+        "forward_started",
+        None,
+        None,
+        None,
+    );
+    let (Ok(approved), Ok(started)) = (Record::from_hold(&approved), Record::from_hold(&started))
+    else {
+        return Err(Refusal::Audit);
+    };
+    // The claim guard releases the claim if this future is dropped while it waits.
+    sink.append_gating_pair(approved, started)
+        .await
+        .map_err(|_| Refusal::Audit)?;
+    claim
+        .commit(|| app.still_holds(identity, req))
+        .map_err(|r| match r {
+            crate::hold::ClaimRefusal::Closed => Refusal::Shutdown {
+                after_persist: true,
+            },
+            crate::hold::ClaimRefusal::Policy => Refusal::Policy {
+                after_persist: true,
+            },
+        })
+}
+
+/// Answer the approver, write the terminal record and return the refusal code for the caller to
+/// render. The entry's guard has nothing left to record afterwards.
+pub(super) fn refused(guard: &mut Guard, confirm: &SharedConfirm, r: Refusal) -> Code {
+    guard.phase = Phase::Done;
+    match r {
+        Refusal::Audit => {
+            if let Some(c) = take_confirm(confirm) {
+                c.send(Confirm::AuditUnavailable);
+            }
+            guard.write(
+                "audit_unavailable",
+                None,
+                Some("audit_unavailable"),
+                Some(503),
+            );
+            Code::AuditUnavailable
+        }
+        Refusal::Shutdown { after_persist } => {
+            if let Some(c) = take_confirm(confirm) {
+                c.send(Confirm::Abandoned);
+            }
+            let transition = if after_persist {
+                "claim_aborted"
+            } else {
+                "abandoned_after_approve"
+            };
+            guard.write(transition, None, Some("shutdown"), Some(503));
+            Code::Shutdown
+        }
+        Refusal::Policy { after_persist } => {
+            if let Some(c) = take_confirm(confirm) {
+                c.send(Confirm::PolicyChanged);
+            }
+            let transition = if after_persist {
+                "claim_aborted"
+            } else {
+                "dropped_on_reload"
+            };
+            guard.write(transition, None, Some("dropped_on_reload"), Some(503));
+            Code::DroppedOnReload
+        }
+    }
+}

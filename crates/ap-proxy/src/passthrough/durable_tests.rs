@@ -82,6 +82,26 @@ impl Dt {
         panic!("durable hold {n} never appeared: {:?}", self.kinds());
     }
 
+    /// Poll `token` until its status is `status`.
+    async fn poll_until(&self, token: &str, status: &str) -> Value {
+        for _ in 0..250 {
+            let req = Request::builder()
+                .method("GET")
+                .uri(format!("/poll/{token}"))
+                .header("host", AUTH)
+                .body(Body::empty())
+                .unwrap();
+            let (p, b) = self.t.send(req).await.unwrap();
+            assert_eq!(p.status, 200);
+            let v: Value = serde_json::from_slice(&b).unwrap();
+            if v["status"] == status {
+                return v;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("poll never reached {status}");
+    }
+
     /// Wait until a record of `kind` exists (non-waiting records are written by the writer).
     async fn has(&self, kind: &str, n: usize) {
         for _ in 0..250 {
@@ -92,6 +112,27 @@ impl Dt {
         }
         panic!("no {kind} x{n}: {:?}", self.kinds());
     }
+}
+
+/// A hold record that belongs to no request of the test, to drive the sink by itself.
+fn side_record(transition: &'static str) -> crate::durable::record::Record {
+    crate::durable::record::Record::from_hold(&ap_core::audit::HoldRec {
+        request_id: "00000000000000000000000000000000".into(),
+        identity: "side".into(),
+        route: None,
+        method: "POST".into(),
+        path: "/side".into(),
+        digest: None,
+        transition,
+        approver: None,
+        code: None,
+        status: None,
+        duration_ms: 0,
+        auth_present: false,
+        upstream: None,
+        policy_generation: None,
+    })
+    .unwrap()
 }
 
 const ASYNC_MODE: &str = "hold_mode = \"async\"";
@@ -409,4 +450,378 @@ async fn a_refusal_whose_record_cannot_be_written_stands_unchanged() {
     );
     let c = d.sink.counters();
     assert!(c.write_failures_non_waiting >= 1, "{c:?}");
+}
+
+// ---------------------------------------------------------------- the forward claim (4.2)
+
+/// A request held on `path`. Returns its id, and for the async path the poll token. The blocking
+/// path's handler runs in the returned task.
+struct Submitted {
+    id: String,
+    token: Option<String>,
+    task: Option<tokio::task::JoinHandle<Result<(http::response::Parts, Bytes), ()>>>,
+}
+
+impl Dt {
+    async fn submit(&self, async_mode: bool, path: &str, body: &str) -> Submitted {
+        let n = self
+            .records()
+            .iter()
+            .filter(|v| v["kind"] == "held")
+            .count()
+            + 1;
+        if async_mode {
+            let (p, b) = self.t.send(self.t.post(path, body)).await.unwrap();
+            assert_eq!(p.status, 202, "{}", String::from_utf8_lossy(&b));
+            let v: Value = serde_json::from_slice(&b).unwrap();
+            let id = v["request_id"].as_str().unwrap().to_string();
+            assert_eq!(self.held(n).await, id);
+            Submitted {
+                id,
+                token: Some(v["poll_token"].as_str().unwrap().to_string()),
+                task: None,
+            }
+        } else {
+            let task = self.t.spawn(self.t.post(path, body));
+            let id = self.held(n).await;
+            until("entry pending", || {
+                self.t.app.hold.state(&id) == Some(State::Pending)
+            })
+            .await;
+            Submitted {
+                id,
+                token: None,
+                task: Some(task),
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn approved_and_forward_started_are_durable_and_the_flow_completes() {
+    for async_mode in [false, true] {
+        let mock = Mock::start().await;
+        let d = Dt::new("durable-pair", &mock.up, async_mode).await;
+        let s = d.submit(async_mode, "/discord/hold/ok", "{}").await;
+        assert_eq!(
+            d.t.app.hold.approve(&s.id, "alice").await,
+            ApproveResult::Success
+        );
+        match (&s.task, &s.token) {
+            (Some(_), _) => {}
+            (None, Some(tok)) => {
+                d.poll_until(tok, "approved_and_sent").await;
+            }
+            _ => unreachable!(),
+        }
+        if let Some(task) = s.task {
+            let (p, b) = task.await.unwrap().unwrap();
+            assert_eq!((p.status.as_u16(), &b[..]), (200, &b"ok"[..]));
+        }
+        d.has("completed", 1).await;
+        assert_eq!(
+            d.kinds(),
+            ["start", "held", "approved", "forward_started", "completed"],
+            "async={async_mode}"
+        );
+        let recs = d.records();
+        let approved = recs.iter().find(|v| v["kind"] == "approved").unwrap();
+        assert_eq!(approved["approver"], "alice");
+        assert_eq!(approved["request_id"], s.id);
+        // The approver is named once, in the file; stdout has no hold transition.
+        assert!(d.t.transitions().is_empty(), "{}", d.t.text());
+        assert_eq!(mock.recorded().len(), 1);
+        d.t.assert_clean();
+    }
+}
+
+#[tokio::test]
+async fn a_pair_that_is_not_durable_refuses_the_forward_and_opens_no_connection() {
+    use crate::durable::fault::WriteAct;
+    // The failure is injected three ways: the sync, the write of `forward_started`, and a sink
+    // that is already down when the approval arrives.
+    for how in ["sync", "write", "down"] {
+        for async_mode in [false, true] {
+            let raw = Raw::start().await;
+            let mut p = dparams();
+            p.retry = Duration::from_secs(3600);
+            let mut o = Opts::default();
+            o.limits.cooldown = Duration::from_secs(30);
+            let d = Dt::with("durable-pair-fails", &raw.up, async_mode, p, o).await;
+            let s = d.submit(async_mode, "/discord/hold/ok", "{}").await;
+            match how {
+                "sync" => d.fs.script_sync([SyncAct::Err(libc::EIO)]),
+                "write" => d.fs.script_write([WriteAct::Ok, WriteAct::Err(libc::EIO)]),
+                _ => d.fs.fail_syncs_forever(libc::EIO),
+            }
+            if how == "down" {
+                // Take the sink down with a non-waiting record before the approval.
+                d.sink.append_non_waiting(side_record("completed"));
+                until("sink failed", || {
+                    d.sink.health() != crate::durable::Health::Healthy
+                })
+                .await;
+            }
+            let result = d.t.app.hold.approve(&s.id, "alice").await;
+            assert_eq!(
+                result,
+                ApproveResult::AuditUnavailable,
+                "{how} async={async_mode}"
+            );
+            if let (None, Some(tok)) = (&s.task, &s.token) {
+                d.poll_until(tok, "send_failed").await;
+            }
+            if let Some(task) = s.task {
+                let (p, b) = task.await.unwrap().unwrap();
+                assert!(unavailable(&p, &b), "{how}: {p:?} {b:?}");
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            assert_eq!(
+                raw.accepted.load(Ordering::SeqCst),
+                0,
+                "{how}: a connection was opened"
+            );
+            assert_eq!(
+                raw.bytes.load(Ordering::SeqCst),
+                0,
+                "{how}: request bytes reached upstream"
+            );
+            assert_eq!(d.t.app.hold.claiming_len(), 0);
+        }
+    }
+}
+
+/// Hold the claim at `gate` with `set`, approve, and return what the caller and the approver saw
+/// after `during` ran while the handler was held.
+async fn claim_race(
+    tag: &str,
+    async_mode: bool,
+    at_claiming: bool,
+    during: impl FnOnce(&Dt),
+) -> (Dt, Raw, ApproveResult, Option<(u16, String)>, Option<Value>) {
+    let raw = Raw::start().await;
+    let d = Dt::new(tag, &raw.up, async_mode).await;
+    let s = d.submit(async_mode, "/discord/hold/ok", "{}").await;
+    let gate = Gate::new();
+    if at_claiming {
+        d.t.app.pause.set_claiming(Arc::clone(&gate));
+    } else {
+        d.t.app.pause.set_after_approve(Arc::clone(&gate));
+    }
+    let table = Arc::clone(&d.t.app.hold);
+    let id = s.id.clone();
+    let approve = tokio::spawn(async move { table.approve(&id, "alice").await });
+    tokio::time::timeout(Duration::from_secs(5), gate.arrived())
+        .await
+        .expect("handler reached the gate");
+    during(&d);
+    gate.release();
+    let result = approve.await.unwrap();
+    let mut seen = None;
+    let mut polled = None;
+    if let Some(task) = s.task {
+        let (p, b) = task.await.unwrap().unwrap();
+        seen = Some((p.status.as_u16(), code(&b)));
+    }
+    if let Some(tok) = &s.token {
+        polled = Some(d.poll_until(tok, "dropped").await);
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    (d, raw, result, seen, polled)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_before_the_claim_sends_nothing_and_writes_no_forward_started() {
+    for async_mode in [false, true] {
+        let (d, raw, result, seen, polled) =
+            claim_race("durable-shutdown-before", async_mode, false, |d| {
+                assert_eq!(d.t.app.hold.drain_pending(), 0);
+            })
+            .await;
+        assert_eq!(result, ApproveResult::ApprovedButAbandoned);
+        if !async_mode {
+            assert_eq!(seen, Some((503, "shutdown".to_string())));
+        } else {
+            assert_eq!(polled.unwrap()["status"], "dropped");
+        }
+        d.has("abandoned_after_approve", 1).await;
+        assert_eq!(d.count("forward_started"), 0);
+        assert_eq!(
+            d.count("approved"),
+            0,
+            "approved is written with forward_started only"
+        );
+        assert_eq!(raw.accepted.load(Ordering::SeqCst), 0);
+        assert_eq!(raw.bytes.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_during_the_claim_does_not_send_and_is_closed_out_with_claim_aborted() {
+    for async_mode in [false, true] {
+        let (d, raw, result, seen, polled) =
+            claim_race("durable-shutdown-during", async_mode, true, |d| {
+                // The claim is open: shutdown waits for it for at most the grace, and the claim
+                // is not sent when it ends.
+                assert_eq!(d.t.app.hold.claiming_len(), 1);
+                assert_eq!(d.t.app.hold.drain_pending(), 0);
+            })
+            .await;
+        assert_eq!(result, ApproveResult::ApprovedButAbandoned);
+        if !async_mode {
+            assert_eq!(seen, Some((503, "shutdown".to_string())));
+        } else {
+            assert_eq!(polled.unwrap()["status"], "dropped");
+        }
+        d.has("claim_aborted", 1).await;
+        // `forward_started` is durable for a request that sent nothing, and `claim_aborted`
+        // closes it: the conservative direction for a reader (design 4.2, 7.3).
+        let k = d.kinds();
+        let fs_at = k.iter().position(|x| x == "forward_started").unwrap();
+        let ab_at = k.iter().position(|x| x == "claim_aborted").unwrap();
+        assert!(fs_at < ab_at, "{k:?}");
+        assert_eq!(raw.accepted.load(Ordering::SeqCst), 0, "no connection");
+        assert_eq!(raw.bytes.load(Ordering::SeqCst), 0);
+        assert_eq!(d.t.app.hold.claiming_len(), 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_policy_change_during_the_claim_is_not_sent() {
+    for async_mode in [false, true] {
+        let (d, raw, result, seen, polled) =
+            claim_race("durable-policy-during", async_mode, true, |d| {
+                d.t.rewrite(|s| without_grant(&s, PILOT_HOLD));
+            })
+            .await;
+        assert_eq!(result, ApproveResult::PolicyChanged);
+        if !async_mode {
+            assert_eq!(seen, Some((503, "dropped_on_reload".to_string())));
+        } else {
+            assert_eq!(polled.unwrap()["status"], "dropped");
+        }
+        d.has("claim_aborted", 1).await;
+        let aborted = d
+            .records()
+            .into_iter()
+            .find(|v| v["kind"] == "claim_aborted")
+            .unwrap();
+        assert_eq!(aborted["code"], "dropped_on_reload");
+        assert_eq!(raw.accepted.load(Ordering::SeqCst), 0);
+        assert_eq!(raw.bytes.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_waits_for_an_open_claim_for_at_most_the_grace() {
+    let raw = Raw::start().await;
+    let d = Dt::new("durable-wait-claims", &raw.up, false).await;
+    let s = d.submit(false, "/discord/hold/ok", "{}").await;
+    let gate = Gate::new();
+    d.t.app.pause.set_claiming(Arc::clone(&gate));
+    let table = Arc::clone(&d.t.app.hold);
+    let id = s.id.clone();
+    let approve = tokio::spawn(async move { table.approve(&id, "alice").await });
+    gate.arrived().await;
+    d.t.app.hold.drain_pending();
+    assert!(!d.t.app.hold.wait_claims(Duration::from_millis(200)).await);
+    let table = Arc::clone(&d.t.app.hold);
+    let waiter = tokio::spawn(async move { table.wait_claims(Duration::from_secs(5)).await });
+    gate.release();
+    assert!(waiter.await.unwrap());
+    approve.await.unwrap();
+    s.task.unwrap().await.unwrap().ok();
+    assert_eq!(raw.bytes.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_approval_plane_stays_bounded_while_the_pair_waits_on_a_blocked_sink() {
+    for async_mode in [false, true] {
+        let raw = Raw::start().await;
+        // A write bound above the 2 s confirmation, so the approver gives up first.
+        let mut p = dparams();
+        p.write_timeout = Duration::from_secs(6);
+        let d = Dt::with(
+            "durable-approve-bounded",
+            &raw.up,
+            async_mode,
+            p,
+            Opts::default(),
+        )
+        .await;
+        let s = d.submit(async_mode, "/discord/hold/ok", "{}").await;
+        d.fs.script_sync([SyncAct::Block]);
+        let t0 = Instant::now();
+        let table = Arc::clone(&d.t.app.hold);
+        let id = s.id.clone();
+        let approve = tokio::spawn(async move { table.approve(&id, "alice").await });
+        until("pair sync blocked", || d.fs.blocked() == 1).await;
+        // While the pair waits, the table answers at once.
+        let table = Arc::clone(&d.t.app.hold);
+        let probe = tokio::task::spawn_blocking(move || {
+            let t = Instant::now();
+            let _ = (table.list(), table.pending_len(), table.claiming_len());
+            let _ = table.deny("nope", "a");
+            t.elapsed()
+        });
+        let took = tokio::time::timeout(Duration::from_secs(1), probe)
+            .await
+            .expect("the table answered during the claim")
+            .unwrap();
+        assert!(took < Duration::from_millis(200), "{took:?}");
+        // The approver is released by the confirmation bound, never by the audit ack.
+        let result = tokio::time::timeout(Duration::from_secs(4), approve)
+            .await
+            .expect("approve returned within the confirmation bound")
+            .unwrap();
+        assert_eq!(result, ApproveResult::ApprovedUnconfirmed);
+        assert!(t0.elapsed() < Duration::from_secs(4));
+        assert_eq!(
+            raw.accepted.load(Ordering::SeqCst),
+            0,
+            "nothing connected while blocked"
+        );
+        d.fs.release(Release::Ok);
+        // Unblocked, the pair is durable and the request goes out.
+        until("request bytes", || raw.bytes.load(Ordering::SeqCst) > 0).await;
+        let _ = s;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_connect_leaves_forward_started_then_connect_failed() {
+    for async_mode in [false, true] {
+        let mock = Mock::start().await;
+        let dead = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let o = Opts {
+            port: Some(dead),
+            ..Opts::default()
+        };
+        let d = Dt::with("durable-refused", &mock.up, async_mode, dparams(), o).await;
+        let s = d.submit(async_mode, "/discord/hold/ok", "{}").await;
+        // Approver: the connection never exists, so the confirmation says so.
+        assert_eq!(
+            d.t.app.hold.approve(&s.id, "alice").await,
+            ApproveResult::ConnectFailed
+        );
+        if let Some(task) = s.task {
+            let (p, b) = task.await.unwrap().unwrap();
+            assert_eq!(
+                (p.status.as_u16(), code(&b)),
+                (503, "connect_failed".to_string())
+            );
+        }
+        if let Some(tok) = &s.token {
+            d.poll_until(tok, "send_failed").await;
+        }
+        d.has("connect_failed", 1).await;
+        let k = d.kinds();
+        let fs_at = k.iter().position(|x| x == "forward_started").unwrap();
+        let cf_at = k.iter().position(|x| x == "connect_failed").unwrap();
+        assert!(fs_at < cf_at, "forward_started, then connect_failed: {k:?}");
+        assert_eq!(mock.hits(), 0);
+    }
 }

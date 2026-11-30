@@ -210,13 +210,13 @@ async fn drive(d: Drive) {
     };
     guard.record(&decision);
     match decision {
-        Decision::Approved { confirm, .. } => {
+        Decision::Approved { confirm, approver } => {
             guard.phase = Phase::Approved;
             let out = forward(
                 &app,
                 req,
                 &mut guard,
-                confirm,
+                (confirm, &approver),
                 headers,
                 bytes,
                 method,
@@ -250,7 +250,7 @@ async fn forward(
     app: &Arc<PtApp>,
     req: Arc<HeldRequest>,
     guard: &mut Guard,
-    confirm: ConfirmTx,
+    (confirm, approver): (ConfirmTx, &str),
     headers: HeaderMap,
     bytes: Bytes,
     method: http::Method,
@@ -261,6 +261,22 @@ async fn forward(
 
     #[cfg(any(test, feature = "matrix-upstream"))]
     app.pause.after_approve().await;
+
+    // `fail_closed`: claim the forward and make `approved` and `forward_started` durable before
+    // the request is handed to the HTTP client (design 3.2, 4.2). A failure ends as the poll
+    // status `send_failed` with the record `audit_unavailable`.
+    let mut claimed = false;
+    if let Some(sink) = app.durable.clone() {
+        match durable::claim(app, &sink, guard, &req, approver).await {
+            Ok(()) => claimed = true,
+            Err(why) => {
+                return match durable::refused(guard, &confirm, why) {
+                    Code::AuditUnavailable => Final::SendFailed,
+                    _ => Final::Dropped,
+                };
+            }
+        }
+    }
 
     let audit_failed = Arc::new(AtomicBool::new(false));
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -279,6 +295,7 @@ async fn forward(
         shutdown: Arc::clone(&shutdown),
         policy_changed: Arc::clone(&policy_changed),
         failed: false,
+        claimed,
     };
     let send = app
         .held_client

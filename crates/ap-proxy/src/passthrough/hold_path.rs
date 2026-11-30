@@ -257,7 +257,11 @@ impl Guard {
     fn record(&self, d: &Decision) {
         match d {
             Decision::Approved { approver, .. } => {
-                self.write("approved", Some(approver), None, None);
+                // In `fail_closed` `approved` is a gating record: it is durable with
+                // `forward_started` as one pair (design 3.2), written by the forward claim.
+                if self.app.durable.is_none() {
+                    self.write("approved", Some(approver), None, None);
+                }
             }
             Decision::Denied { approver } => {
                 self.write("denied", Some(approver), Some("human_denied"), Some(423));
@@ -321,6 +325,9 @@ struct HeldBody {
     shutdown: Arc<AtomicBool>,
     policy_changed: Arc<AtomicBool>,
     failed: bool,
+    /// `fail_closed`: `approved` and `forward_started` are already durable and the claim is
+    /// closed, so the first poll writes nothing and claims nothing (design 3.2).
+    claimed: bool,
 }
 
 /// Why the start claim refused.
@@ -338,7 +345,14 @@ impl Stream for HeldBody {
         if this.failed {
             return Poll::Ready(None);
         }
-        if this.first {
+        if this.first && this.claimed {
+            // The records were made durable before the request was handed to the client. This
+            // poll only marks milestone 1: the connection exists, no request byte has left.
+            this.first = false;
+            this.started.set();
+            #[cfg(any(test, feature = "matrix-upstream"))]
+            this.app.pause.between_milestones();
+        } else if this.first {
             this.first = false;
             // Shutdown (design 3.7): only a request that claims its start before the drain runs
             // on, and the claim includes the `forward_started` write. Milestone 1: the connection
@@ -612,7 +626,7 @@ pub(super) async fn run(r: Request<'_>) -> Result<Response<Body>, ConnAbort> {
     };
     guard.record(&decision);
     match decision {
-        Decision::Approved { confirm, .. } => {
+        Decision::Approved { confirm, approver } => {
             guard.phase = Phase::Approved;
             forward_approved(Forward {
                 app,
@@ -620,6 +634,7 @@ pub(super) async fn run(r: Request<'_>) -> Result<Response<Body>, ConnAbort> {
                 trail,
                 guard,
                 confirm,
+                approver,
                 headers,
                 bytes,
                 method: parts.method,
@@ -659,6 +674,7 @@ struct Forward<'a> {
     trail: Trail,
     guard: Guard,
     confirm: ConfirmTx,
+    approver: String,
     headers: HeaderMap,
     bytes: Bytes,
     method: http::Method,
@@ -678,6 +694,7 @@ async fn forward_approved(f: Forward<'_>) -> Result<Response<Body>, ConnAbort> {
         trail,
         mut guard,
         confirm,
+        approver,
         headers,
         bytes,
         method,
@@ -688,6 +705,22 @@ async fn forward_approved(f: Forward<'_>) -> Result<Response<Body>, ConnAbort> {
 
     #[cfg(any(test, feature = "matrix-upstream"))]
     app.pause.after_approve().await;
+
+    // `fail_closed`: claim the forward and make `approved` and `forward_started` durable before
+    // the request is handed to the HTTP client (design 3.2, 4.2).
+    let mut claimed = false;
+    if let Some(sink) = app.durable.clone() {
+        match durable::claim(&app, &sink, &guard, &req, &approver).await {
+            Ok(()) => claimed = true,
+            Err(why) => {
+                let code = durable::refused(&mut guard, &confirm, why);
+                return Ok(match code {
+                    Code::Shutdown => refuse(&app, &trail, code),
+                    _ => finish(&app, &trail, code),
+                });
+            }
+        }
+    }
 
     let audit_failed = Arc::new(AtomicBool::new(false));
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -706,6 +739,7 @@ async fn forward_approved(f: Forward<'_>) -> Result<Response<Body>, ConnAbort> {
         shutdown: Arc::clone(&shutdown),
         policy_changed: Arc::clone(&policy_changed),
         failed: false,
+        claimed,
     };
     let send = app
         .held_client

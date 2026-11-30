@@ -189,3 +189,34 @@ async fn a_full_tmpfs_gives_a_real_enospc_on_write() {
     drop(sink);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Test 10 (section 10): the latency `per_record` adds to a gating append on the real disk. Run by
+/// hand on the stated Linux disk (`cargo test --release ... -- --ignored --nocapture latency`);
+/// it prints p50, p99 and max and asserts nothing about them (no threshold is promised).
+#[tokio::test]
+#[ignore = "measurement, run by hand on the target disk"]
+async fn per_record_latency_measurement() {
+    let s = Scratch::new("latency");
+    let dir = std::env::var_os("AP_TEST_LATENCY_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| s.path().canonicalize().unwrap())
+        .join(format!("audit-{}", std::process::id()));
+    let sink = open(&dir);
+    let n = 2000usize;
+    let mut us = Vec::with_capacity(n);
+    for _ in 0..n {
+        let t = std::time::Instant::now();
+        sink.append_gating(hold_rec("held")).await.unwrap();
+        us.push(t.elapsed().as_micros() as u64);
+    }
+    us.sort_unstable();
+    let pick = |q: f64| us[((us.len() as f64 * q) as usize).min(us.len() - 1)];
+    println!(
+        "per_record latency over {n} appends: p50 {} us, p99 {} us, max {} us",
+        pick(0.50),
+        pick(0.99),
+        us[us.len() - 1]
+    );
+    drop(sink);
+    let _ = std::fs::remove_dir_all(&dir);
+}

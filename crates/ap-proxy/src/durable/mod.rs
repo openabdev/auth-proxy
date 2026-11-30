@@ -17,7 +17,9 @@ pub mod writer;
 pub(crate) mod fault;
 
 #[cfg(test)]
-mod writer_tests;
+mod segment_tests;
+#[cfg(test)]
+pub(crate) mod writer_tests;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;

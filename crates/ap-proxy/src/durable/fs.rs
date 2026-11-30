@@ -847,6 +847,75 @@ mod tests {
             assert_eq!(fresh.prev_tail().unwrap(), PrevTail::None);
         }
 
+        /// The whole stack on real files: a boot, a restart over the same directory, a planted
+        /// torn tail, and the old file never written again.
+        #[tokio::test]
+        async fn real_files_one_segment_per_boot_and_a_torn_tail_is_reported() {
+            use crate::durable::writer_tests::{hold_rec, params, quiet};
+            use crate::durable::DurableSink;
+            let t = Tmp::new();
+            let dir = t.s("audit");
+            let boot = |dir: &str| {
+                let mut tries = 0;
+                loop {
+                    match FsBackend::open(dir) {
+                        Ok(b) => break b,
+                        // The previous writer thread still holds the lock for a moment.
+                        Err(StartupError::Locked) if tries < 200 => {
+                            tries += 1;
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        Err(e) => panic!("open: {e}"),
+                    }
+                }
+            };
+            let s1 = DurableSink::start(Box::new(boot(&dir)), params(), quiet()).unwrap();
+            assert_eq!(s1.append_gating(hold_rec("held")).await, Ok(2));
+            assert!(s1.shutdown().await);
+            let first: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .collect();
+            assert_eq!(first.len(), 1);
+            let before = std::fs::read(&first[0]).unwrap();
+            assert_eq!(before.iter().filter(|b| **b == b'\n').count(), 2);
+            // A torn tail left by a killed boot.
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            let torn = t
+                .path()
+                .join("audit")
+                .join("audit.ffffffffffffffff.00000000000000000001.jsonl");
+            std::fs::write(&torn, b"{\"v\":1,\"boot\":\"ffff").unwrap();
+            let s2 = DurableSink::start(Box::new(boot(&dir)), params(), quiet()).unwrap();
+            assert_eq!(s2.append_gating(hold_rec("held")).await, Ok(2));
+            assert!(s2.shutdown().await);
+            let mut names: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            assert_eq!(names.len(), 3, "{names:?}");
+            assert_eq!(
+                std::fs::read(&first[0]).unwrap(),
+                before,
+                "old segment untouched"
+            );
+            let new = names
+                .iter()
+                .find(|n| n.contains(s2.boot()))
+                .expect("new boot's segment");
+            let text = std::fs::read_to_string(t.path().join("audit").join(new)).unwrap();
+            let start: serde_json::Value =
+                serde_json::from_str(text.lines().next().unwrap()).unwrap();
+            assert_eq!(start["kind"], "start");
+            assert_eq!(start["prev_tail"], "torn");
+            let mode = std::fs::metadata(t.path().join("audit").join(new))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
         #[test]
         fn the_newest_segment_decides_the_tail() {
             let t = Tmp::new();

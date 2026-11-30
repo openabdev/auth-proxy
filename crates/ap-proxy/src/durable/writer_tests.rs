@@ -19,6 +19,8 @@ pub(super) fn params() -> Params {
         max_record_bytes: 4096,
         max_total_bytes: 1 << 30,
         shutdown_grace: Duration::from_millis(300),
+        ready_writes: 3,
+        ready_after: Duration::from_millis(100),
     }
 }
 
@@ -533,4 +535,178 @@ async fn seq_is_assigned_by_the_writer_in_queue_order() {
     got.sort_unstable();
     assert_eq!(got, (2..=9).collect::<Vec<_>>());
     assert_eq!(seqs(&fs), (1..=9).collect::<Vec<_>>());
+}
+
+// ---------------------------------------------------------------- recovery (4.4, 8.3)
+
+fn gap_of(fs: &MemFs) -> serde_json::Value {
+    fs.records()
+        .into_iter()
+        .find(|v| v["kind"] == "gap")
+        .expect("a gap record")
+}
+
+#[tokio::test]
+async fn gap_arithmetic_after_a_sync_error_and_no_sync_retry_on_the_failed_descriptor() {
+    let fs = MemFs::new();
+    let sink = start(&fs, params());
+    assert_eq!(sink.append_gating(hold_rec("held")).await, Ok(2)); // N = 2
+    let first_segment: String = fs.files().keys().next().unwrap().clone();
+    fs.script_sync([SyncAct::Err(libc::EIO)]);
+    assert_eq!(
+        sink.append_gating(hold_rec("approved")).await, // seq 3 = M, not durable
+        Err(AppendError::Failed)
+    );
+    until("gap written", || sink.counters().gaps == 1).await;
+    let gap = gap_of(&fs);
+    assert_eq!(gap["seq"], 4, "the gap has seq M + 1");
+    assert_eq!(gap["last_durable_seq"], 2);
+    assert_eq!(gap["lost_from_seq"], 3, "N + 1");
+    assert_eq!(gap["lost_to_seq"], 3, "M");
+    assert_eq!(gap["reason"], "fsync");
+    assert_eq!(gap["errno"], libc::EIO);
+    assert_eq!(gap["prev_segment"], first_segment.as_str());
+    // The new segment is named for first_seq = M + 1 and holds the gap first.
+    let files = fs.files();
+    assert_eq!(files.len(), 2);
+    let new = files.keys().find(|k| **k != first_segment).unwrap();
+    assert!(new.ends_with(".00000000000000000004.jsonl"), "{new}");
+    // No sync_data on the failed descriptor after its error: the next sync comes after a create.
+    let calls = fs.calls();
+    let failed_at = calls
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| **c == Call::SyncData)
+        .map(|(i, _)| i)
+        .nth(2)
+        .expect("the failing sync_data");
+    let after = &calls[failed_at + 1..];
+    let create = after
+        .iter()
+        .position(|c| matches!(c, Call::Create(_)))
+        .expect("a new segment is created");
+    assert!(
+        !after[..create].contains(&Call::SyncData),
+        "sync_data retried on the failed descriptor: {after:?}"
+    );
+    // Directory synced before the gap is written; the gap is synced.
+    let sd = after.iter().position(|c| *c == Call::SyncDir).unwrap();
+    let w = after
+        .iter()
+        .position(|c| matches!(c, Call::Write(..)))
+        .unwrap();
+    assert!(create < sd && sd < w);
+    // The first record after the gap is M + 2.
+    until("healthy for gating", || sink.health() == Health::Healthy).await;
+    assert_eq!(sink.append_gating(hold_rec("held")).await, Ok(5));
+}
+
+#[tokio::test]
+async fn a_write_error_gap_has_reason_write_and_enospc_has_its_own() {
+    for (errno, reason) in [(libc::EIO, "write"), (libc::ENOSPC, "enospc")] {
+        let fs = MemFs::new();
+        let sink = start(&fs, params());
+        fs.script_write([WriteAct::Err(errno)]);
+        assert!(sink.append_gating(hold_rec("held")).await.is_err());
+        until("gap", || sink.counters().gaps == 1).await;
+        let g = gap_of(&fs);
+        assert_eq!(g["reason"], reason);
+        assert_eq!(g["errno"], errno);
+        assert_eq!(g["last_durable_seq"], 1);
+        assert_eq!(g["lost_to_seq"], 2);
+    }
+}
+
+#[tokio::test]
+async fn recovery_needs_no_traffic_and_gating_waits_for_the_readiness_rule() {
+    let fs = MemFs::new();
+    let mut p = params();
+    p.ready_after = Duration::from_millis(400);
+    let sink = start(&fs, p);
+    fs.script_sync([SyncAct::Err(libc::EIO)]);
+    assert!(sink.append_gating(hold_rec("held")).await.is_err());
+    // No further request: the writer's own timer writes the gap.
+    until("gap without traffic", || sink.counters().gaps == 1).await;
+    // The gap is durable, but gating stays refused until 3 writes or ready_after.
+    assert_eq!(
+        sink.append_gating(hold_rec("held")).await,
+        Err(AppendError::Refused(Health::Recovering))
+    );
+    until("ready after the wait", || sink.health() == Health::Healthy).await;
+    assert!(sink.append_gating(hold_rec("held")).await.is_ok());
+}
+
+#[tokio::test]
+async fn three_further_durable_writes_end_the_readiness_wait_early() {
+    let fs = MemFs::new();
+    let mut p = params();
+    p.ready_after = Duration::from_secs(3600);
+    let sink = start(&fs, p);
+    fs.script_sync([SyncAct::Err(libc::EIO)]);
+    assert!(sink.append_gating(hold_rec("held")).await.is_err());
+    until("gap", || sink.counters().gaps == 1).await;
+    assert_eq!(sink.health(), Health::Recovering);
+    for _ in 0..3 {
+        sink.append_non_waiting(hold_rec("completed"));
+    }
+    until("healthy by writes", || sink.health() == Health::Healthy).await;
+    assert!(sink.append_gating(hold_rec("held")).await.is_ok());
+}
+
+#[tokio::test]
+async fn failed_recovery_attempts_repeat_until_the_disk_works() {
+    let fs = MemFs::new();
+    let sink = start(&fs, params());
+    fs.script_sync([SyncAct::Err(libc::EIO)]);
+    // Two creates fail (disk full), the third works.
+    fs.script_create([Err(libc::ENOSPC), Err(libc::ENOSPC)]);
+    assert!(sink.append_gating(hold_rec("held")).await.is_err());
+    until("gap after retries", || sink.counters().gaps == 1).await;
+    assert!(fs.count("create") >= 4, "start + 2 failed + 1 good");
+    assert_eq!(gap_of(&fs)["lost_to_seq"], 2);
+}
+
+#[tokio::test]
+async fn a_name_collision_during_recovery_keeps_the_sink_failed_until_restart() {
+    let fs = MemFs::new();
+    let sink = start(&fs, params());
+    fs.script_sync([SyncAct::Err(libc::EIO)]);
+    fs.script_create([Err(libc::EEXIST)]);
+    assert!(sink.append_gating(hold_rec("held")).await.is_err());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(sink.health(), Health::Failed);
+    let creates = fs.count("create");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(fs.count("create"), creates, "no further attempt");
+    assert_eq!(
+        sink.append_gating(hold_rec("held")).await,
+        Err(AppendError::Refused(Health::Failed))
+    );
+    assert_eq!(sink.counters().gaps, 0);
+}
+
+#[tokio::test]
+async fn a_directory_sync_failure_leaves_the_new_name_tried_and_the_sink_failed() {
+    let fs = MemFs::new();
+    let sink = start(&fs, params());
+    fs.script_sync([SyncAct::Err(libc::EIO)]);
+    fs.script_sync_dir([Err(libc::EIO)]);
+    assert!(sink.append_gating(hold_rec("held")).await.is_err());
+    // The next attempt finds its own half-made segment: EEXIST, Failed until restart.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(sink.health(), Health::Failed);
+    assert_eq!(sink.counters().gaps, 0);
+}
+
+#[tokio::test]
+async fn shutdown_does_not_wait_for_a_failed_sink_to_recover() {
+    let fs = MemFs::new();
+    let mut p = params();
+    p.retry = Duration::from_secs(3600);
+    let sink = start(&fs, p);
+    fs.script_sync([SyncAct::Err(libc::EIO)]);
+    assert!(sink.append_gating(hold_rec("held")).await.is_err());
+    let t0 = Instant::now();
+    assert!(sink.shutdown().await);
+    assert!(t0.elapsed() < Duration::from_millis(200));
 }

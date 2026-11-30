@@ -16,8 +16,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::{oneshot, Notify};
 
-use super::backend::SinkBackend;
-use super::record::{Envelope, Record};
+use super::backend::{segment_name, SinkBackend};
+use super::record::{Envelope, GapInfo, GapReason, Record};
 
 /// Settings of one sink, from `[audit]` plus the readiness rule of 8.3.
 #[derive(Debug, Clone)]
@@ -28,6 +28,26 @@ pub struct Params {
     pub max_record_bytes: usize,
     pub max_total_bytes: u64,
     pub shutdown_grace: Duration,
+    /// After a `gap` is durable, gating stays refused until this many further writes have been
+    /// made durable or `ready_after` has passed, whichever comes first (8.3).
+    pub ready_writes: u64,
+    pub ready_after: Duration,
+}
+
+impl Params {
+    /// The values of the config, with the readiness rule of 8.3 (3 writes or 10 seconds).
+    pub fn from_config(a: &ap_core::config::Audit) -> Params {
+        Params {
+            channel_capacity: a.channel_capacity,
+            write_timeout: Duration::from_millis(a.write_timeout_ms),
+            retry: Duration::from_millis(a.retry_ms),
+            max_record_bytes: a.max_record_bytes,
+            max_total_bytes: a.max_total_bytes,
+            shutdown_grace: Duration::from_millis(a.shutdown_grace_ms),
+            ready_writes: 3,
+            ready_after: Duration::from_secs(10),
+        }
+    }
 }
 
 /// The state of the sink (4.3). `Recovering` also covers the readiness wait after a `gap` (8.3).
@@ -141,6 +161,14 @@ pub(crate) struct Shared {
     cv: Condvar,
     // Health inputs.
     failed: AtomicBool,
+    /// The sink stays `Failed` until restart (a segment name collided, 4.4 and section 0).
+    permanent: AtomicBool,
+    /// A recovery attempt is running.
+    recovering: AtomicBool,
+    /// Monotonic ms (plus one) at which the readiness wait after a `gap` ends; 0 for none.
+    ready_deadline_ms: AtomicU64,
+    /// Durable writes since the `gap`.
+    writes_since_gap: AtomicU64,
     quota: AtomicBool,
     closing: AtomicBool,
     /// 0 while the writer is idle; otherwise the monotonic ms (plus one) when it took its job.
@@ -171,6 +199,10 @@ impl Shared {
             q: Mutex::new(Queue::default()),
             cv: Condvar::new(),
             failed: AtomicBool::new(false),
+            permanent: AtomicBool::new(false),
+            recovering: AtomicBool::new(false),
+            ready_deadline_ms: AtomicU64::new(0),
+            writes_since_gap: AtomicU64::new(0),
             quota: AtomicBool::new(false),
             closing: AtomicBool::new(false),
             busy_since: AtomicU64::new(0),
@@ -221,7 +253,21 @@ impl Shared {
             return Health::Quota;
         }
         if self.failed.load(Ordering::SeqCst) {
-            return Health::Failed;
+            return if !self.permanent.load(Ordering::SeqCst)
+                && self.recovering.load(Ordering::SeqCst)
+            {
+                Health::Recovering
+            } else {
+                Health::Failed
+            };
+        }
+        let deadline = self.ready_deadline_ms.load(Ordering::SeqCst);
+        if deadline != 0
+            && self.writes_since_gap.load(Ordering::SeqCst) < self.params.ready_writes
+            && self.mono_ms().saturating_add(1) < deadline
+        {
+            // The `gap` is durable; gating waits for the readiness rule of 8.3.
+            return Health::Recovering;
         }
         let since = self.busy_since.load(Ordering::SeqCst);
         if since != 0 {
@@ -307,7 +353,10 @@ impl Shared {
         let mut q = self.lock();
         let h = self.health();
         let share = (self.params.channel_capacity / 2).max(1);
-        let usable = matches!(h, Health::Healthy | Health::Stuck);
+        // A record can be queued unless the sink is failed, latched or recovering a segment. The
+        // readiness wait after a `gap` also reports `Recovering`, and its writes count toward it.
+        let usable = matches!(h, Health::Healthy | Health::Stuck)
+            || (h == Health::Recovering && !self.failed.load(Ordering::SeqCst));
         if self.closing.load(Ordering::SeqCst)
             || !usable
             || q.non_waiting >= share
@@ -347,7 +396,7 @@ pub const QUOTA_NOTICE: &str =
 pub type Notice = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// What the writer has to remember between jobs.
-#[allow(dead_code)] // `notice`, `segment` and `used` are read by recovery and the quota latch.
+#[allow(dead_code)] // `notice` is read by the quota latch.
 pub(crate) struct WriterState {
     pub backend: Box<dyn SinkBackend>,
     pub notice: Notice,
@@ -424,30 +473,72 @@ impl Shared {
     }
 }
 
+/// What the writer remembers about the failure it is recovering from (4.4).
+struct Failure {
+    reason: GapReason,
+    errno: Option<i32>,
+    /// `N`: the highest `seq` acknowledged durable.
+    last_durable: u64,
+    /// `M`: the highest `seq` assigned.
+    lost_to: u64,
+    next_retry: Instant,
+}
+
+enum Next {
+    Job(Job),
+    Recover,
+    Exit,
+}
+
 /// The writer loop. Runs on its own thread until the queue is drained after `begin_shutdown`.
 pub(crate) fn run(shared: Arc<Shared>, mut st: WriterState) {
+    let mut failure: Option<Failure> = None;
     loop {
-        let job = {
+        let next = {
             let mut q = shared.lock();
             loop {
+                let failed = shared.failed.load(Ordering::SeqCst);
+                let closing = shared.closing.load(Ordering::SeqCst);
+                let retrying = failed && !closing && !shared.permanent.load(Ordering::SeqCst);
+                let mut wait = None;
+                if retrying {
+                    let due = failure.as_ref().map_or(Instant::now(), |f| f.next_retry);
+                    let now = Instant::now();
+                    if now >= due {
+                        break Next::Recover;
+                    }
+                    wait = Some(due - now);
+                }
                 if let Some(j) = shared.take_job(&mut q) {
-                    break Some(j);
+                    break Next::Job(j);
                 }
-                if shared.closing.load(Ordering::SeqCst) {
-                    break None;
+                if closing {
+                    break Next::Exit;
                 }
-                q = shared.cv.wait(q).unwrap_or_else(|p| p.into_inner());
+                q = match wait {
+                    Some(d) => {
+                        shared
+                            .cv
+                            .wait_timeout(q, d)
+                            .unwrap_or_else(|p| p.into_inner())
+                            .0
+                    }
+                    None => shared.cv.wait(q).unwrap_or_else(|p| p.into_inner()),
+                };
             }
         };
-        let Some(job) = job else { break };
-        process(&shared, &mut st, job);
+        match next {
+            Next::Job(job) => process(&shared, &mut st, &mut failure, job),
+            Next::Recover => recover(&shared, &mut st, &mut failure),
+            Next::Exit => break,
+        }
     }
     shared.drained.store(true, Ordering::SeqCst);
     shared.drained_notify.notify_waiters();
     shared.drained_notify.notify_one();
 }
 
-fn process(shared: &Shared, st: &mut WriterState, job: Job) {
+fn process(shared: &Shared, st: &mut WriterState, failure: &mut Option<Failure>, job: Job) {
     if job.cancel.load(Ordering::SeqCst) {
         // The requester gave up before the writer took the job: no seq, nothing written (4.3).
         shared.cancelled_skipped.fetch_add(1, Ordering::SeqCst);
@@ -474,10 +565,21 @@ fn process(shared: &Shared, st: &mut WriterState, job: Job) {
     shared.busy_since.store(0, Ordering::SeqCst);
     match result {
         Ok(()) => {
+            st.used = st.used.saturating_add(line.len() as u64);
             shared.last_durable_seq.store(seq, Ordering::SeqCst);
+            shared.writes_since_gap.fetch_add(1, Ordering::SeqCst);
             shared.finish(job, Ok(seq));
         }
-        Err((class, _e)) => {
+        Err((class, e)) => {
+            st.used = st.used.saturating_add(line.len() as u64);
+            // The descriptor is untrusted from here: no retry of `sync_data` on it (4.4).
+            *failure = Some(Failure {
+                reason: gap_reason(class),
+                errno: e.raw_os_error(),
+                last_durable: shared.last_durable_seq.load(Ordering::SeqCst),
+                lost_to: seq,
+                next_retry: Instant::now() + shared.params.retry,
+            });
             shared.set_last_error(class);
             shared.failed.store(true, Ordering::SeqCst);
             shared.count_failure(job.class);
@@ -485,4 +587,79 @@ fn process(shared: &Shared, st: &mut WriterState, job: Job) {
             shared.fail_queue(AppendError::Failed);
         }
     }
+}
+
+fn gap_reason(c: ErrorClass) -> GapReason {
+    match c {
+        ErrorClass::Enospc => GapReason::Enospc,
+        ErrorClass::Fsync => GapReason::Fsync,
+        ErrorClass::Timeout => GapReason::Timeout,
+        ErrorClass::Open => GapReason::Open,
+        _ => GapReason::Write,
+    }
+}
+
+/// One recovery attempt (4.4): close the old descriptor, create the next segment named for
+/// `M + 1`, sync the directory, write the `gap` as seq `M + 1` and sync it. Any failure leaves the
+/// sink `Failed` until the next attempt; a name collision leaves it `Failed` until restart.
+fn recover(shared: &Shared, st: &mut WriterState, failure: &mut Option<Failure>) {
+    let Some(f) = failure.as_mut() else { return };
+    f.next_retry = Instant::now() + shared.params.retry;
+    shared.recovering.store(true, Ordering::SeqCst);
+    let outcome = try_recover(shared, st, f);
+    shared.recovering.store(false, Ordering::SeqCst);
+    match outcome {
+        Ok(()) => {
+            *failure = None;
+        }
+        Err(Recovery::Retry(class)) => shared.set_last_error(class),
+        Err(Recovery::Permanent) => {
+            shared.set_last_error(ErrorClass::Open);
+            shared.permanent.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+enum Recovery {
+    Retry(ErrorClass),
+    Permanent,
+}
+
+fn try_recover(shared: &Shared, st: &mut WriterState, f: &Failure) -> Result<(), Recovery> {
+    st.backend.close_segment();
+    let gap_seq = f.lost_to + 1;
+    let name = segment_name(&shared.boot, gap_seq);
+    if let Err(e) = st.backend.create_segment(&name) {
+        return Err(if e.kind() == io::ErrorKind::AlreadyExists {
+            Recovery::Permanent
+        } else {
+            Recovery::Retry(ErrorClass::Open)
+        });
+    }
+    st.backend
+        .sync_dir()
+        .map_err(|_| Recovery::Retry(ErrorClass::Open))?;
+    let rec = Record::gap(&GapInfo {
+        reason: f.reason,
+        errno: f.errno,
+        last_durable_seq: f.last_durable,
+        lost_to_seq: f.lost_to,
+        prev_segment: &st.segment,
+    })
+    .map_err(|_| Recovery::Retry(ErrorClass::Write))?;
+    let line = rec.line(&shared.envelope(gap_seq));
+    shared.assigned_seq.store(gap_seq, Ordering::SeqCst);
+    write_durably(st.backend.as_mut(), line.as_bytes()).map_err(|(c, _)| Recovery::Retry(c))?;
+    st.used = st.used.saturating_add(line.len() as u64);
+    st.segment = name;
+    shared.last_durable_seq.store(gap_seq, Ordering::SeqCst);
+    shared.gaps.fetch_add(1, Ordering::SeqCst);
+    shared.writes_since_gap.store(0, Ordering::SeqCst);
+    let ready =
+        shared.mono_ms() + u64::try_from(shared.params.ready_after.as_millis()).unwrap_or(u64::MAX);
+    shared
+        .ready_deadline_ms
+        .store(ready.saturating_add(1), Ordering::SeqCst);
+    shared.failed.store(false, Ordering::SeqCst);
+    Ok(())
 }

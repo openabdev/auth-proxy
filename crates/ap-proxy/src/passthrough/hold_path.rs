@@ -352,6 +352,8 @@ impl Stream for HeldBody {
             this.started.set();
             #[cfg(any(test, feature = "matrix-upstream"))]
             this.app.pause.between_milestones();
+            // Test-only kill point: the request is being sent, no outcome exists yet.
+            crate::durable::failpoints::hit(crate::durable::failpoints::AFTER_A_BEFORE_O);
         } else if this.first {
             this.first = false;
             // Shutdown (design 3.7): only a request that claims its start before the drain runs

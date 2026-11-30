@@ -130,10 +130,14 @@ pub(super) async fn claim(
     else {
         return Err(Refusal::Audit);
     };
+    // Test-only kill point: before D (the `forward_started` of this held write) is written.
+    crate::durable::failpoints::hit(crate::durable::failpoints::BEFORE_D);
     // The claim guard releases the claim if this future is dropped while it waits.
     sink.append_gating_pair(approved, started)
         .await
         .map_err(|_| Refusal::Audit)?;
+    // Test-only kill point: D is durable and A has not run.
+    crate::durable::failpoints::hit(crate::durable::failpoints::D_DURABLE_BEFORE_A);
     claim
         .commit(|| app.still_holds(identity, req))
         .map_err(|r| match r {

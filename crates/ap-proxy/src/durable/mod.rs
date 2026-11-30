@@ -19,6 +19,8 @@ pub(crate) mod fault;
 
 #[cfg(test)]
 mod load_tests;
+#[cfg(all(test, unix, feature = "audit-failpoints"))]
+mod real_fault_tests;
 #[cfg(test)]
 mod segment_tests;
 #[cfg(test)]

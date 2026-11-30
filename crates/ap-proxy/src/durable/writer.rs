@@ -17,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{oneshot, Notify};
 
 use super::backend::{segment_name, SinkBackend};
-use super::record::{Envelope, GapInfo, GapReason, Record};
+use super::record::{Envelope, GapInfo, GapReason, Kind, Record};
 
 /// Settings of one sink, from `[audit]` plus the readiness rule of 8.3.
 #[derive(Debug, Clone)]
@@ -442,13 +442,14 @@ fn io_class(e: &io::Error, sync: bool) -> ErrorClass {
 
 /// The `start` record, written before the writer thread exists (4.8).
 pub(crate) fn write_first(backend: &mut dyn SinkBackend, line: &[u8]) -> Result<(), io::Error> {
-    write_durably(backend, line).map_err(|(_, e)| e)
+    write_durably(backend, line, None).map_err(|(_, e)| e)
 }
 
 /// Write the whole line, continuing short writes, then `sync_data`.
 fn write_durably(
     backend: &mut dyn SinkBackend,
     line: &[u8],
+    between: Option<&str>,
 ) -> Result<(), (ErrorClass, io::Error)> {
     let mut off = 0;
     while off < line.len() {
@@ -458,6 +459,10 @@ fn write_durably(
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) => return Err((io_class(&e, false), e)),
         }
+    }
+    if let Some(point) = between {
+        // Test-only pause or kill point: the line is written and not yet synced.
+        super::failpoints::hit(point);
     }
     backend.sync_data().map_err(|e| (io_class(&e, true), e))
 }
@@ -601,7 +606,10 @@ fn process(shared: &Shared, st: &mut WriterState, failure: &mut Option<Failure>,
     shared
         .busy_since
         .store(shared.mono_ms().saturating_add(1), Ordering::SeqCst);
-    let result = write_durably(st.backend.as_mut(), line.as_bytes());
+    // The failpoint of 7.1 "D written, not synced" is the `forward_started` line of a held write.
+    let between =
+        (job.rec.kind == Kind::ForwardStarted).then_some(super::failpoints::D_WRITTEN_NOT_SYNCED);
+    let result = write_durably(st.backend.as_mut(), line.as_bytes(), between);
     shared.busy_since.store(0, Ordering::SeqCst);
     match result {
         Ok(()) => {
@@ -707,7 +715,8 @@ fn try_recover(shared: &Shared, st: &mut WriterState, f: &Failure) -> Result<(),
         .sync_dir()
         .map_err(|_| Recovery::Retry(ErrorClass::Open))?;
     shared.assigned_seq.store(gap_seq, Ordering::SeqCst);
-    write_durably(st.backend.as_mut(), line.as_bytes()).map_err(|(c, _)| Recovery::Retry(c))?;
+    write_durably(st.backend.as_mut(), line.as_bytes(), None)
+        .map_err(|(c, _)| Recovery::Retry(c))?;
     st.used = st.used.saturating_add(line.len() as u64);
     st.segment = name;
     shared.last_durable_seq.store(gap_seq, Ordering::SeqCst);

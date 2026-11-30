@@ -40,6 +40,10 @@ default = []
 matrix-upstream = []
 # Stage 1 measurement only: the hold-tolerance probe route. Off by default, never in a stage 2 build.
 stage1-probe = []
+# Test-only, off by default and never enabled in a release build. Disables the filesystem-type
+# check of the durable audit sink and adds the named pause and kill points of the SIGKILL tests
+# (docs/design/durable-audit.md, section 10).
+audit-failpoints = []
 
 [[test]]
 name = "matrix"

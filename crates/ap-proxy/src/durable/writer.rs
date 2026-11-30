@@ -188,6 +188,9 @@ pub(crate) struct Shared {
     cancelled_skipped: AtomicU64,
     drained: AtomicBool,
     drained_notify: Notify,
+    /// Test hook: writer threads that ever started (must stay at one).
+    #[cfg(test)]
+    pub(crate) writer_starts: AtomicU64,
 }
 
 impl Shared {
@@ -220,7 +223,19 @@ impl Shared {
             cancelled_skipped: AtomicU64::new(0),
             drained: AtomicBool::new(false),
             drained_notify: Notify::new(),
+            #[cfg(test)]
+            writer_starts: AtomicU64::new(0),
         }
+    }
+
+    /// Test hook: queued jobs and the most bytes they can hold (4A item 1).
+    #[cfg(test)]
+    pub(crate) fn queue_stats(&self) -> (usize, usize) {
+        let q = self.lock();
+        (
+            q.jobs.len(),
+            q.jobs.iter().map(|j| j.rec.max_line_len()).sum(),
+        )
     }
 
     fn lock(&self) -> MutexGuard<'_, Queue> {
@@ -507,6 +522,8 @@ enum Next {
 
 /// The writer loop. Runs on its own thread until the queue is drained after `begin_shutdown`.
 pub(crate) fn run(shared: Arc<Shared>, mut st: WriterState) {
+    #[cfg(test)]
+    shared.writer_starts.fetch_add(1, Ordering::SeqCst);
     let mut failure: Option<Failure> = None;
     loop {
         let next = {

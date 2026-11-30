@@ -1125,3 +1125,87 @@ async fn nothing_connects_while_the_pair_sync_is_blocked_and_the_connect_follows
         let _ = s;
     }
 }
+
+// ---------------------------------------------------------------- hostile load (test 7)
+
+fn file_bytes(fs: &MemFs) -> usize {
+    fs.files().values().map(|d| d.len()).sum()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_flood_on_a_stalled_sink_is_refused_promptly_and_the_approval_plane_stays_up() {
+    for async_mode in [false, true] {
+        let mock = Mock::start().await;
+        let mut p = dparams();
+        p.write_timeout = Duration::from_millis(150);
+        p.channel_capacity = 32;
+        let mut o = Opts::default();
+        o.limits.max_total = 4096;
+        o.limits.max_per_identity = 4096;
+        let d = Dt::with("durable-flood-stuck", &mock.up, async_mode, p, o).await;
+        // One entry is already held and pending: the approval plane has something to answer.
+        let h1 = d.t.spawn(d.t.post("/discord/hold/ok", r#"{"n":1}"#));
+        let id1 = d.held(1).await;
+        until("first pending", || {
+            d.t.app.hold.state(&id1) == Some(State::Pending)
+        })
+        .await;
+        // The sink stalls. The next request pays one `write_timeout_ms`; the sink is then `Stuck`.
+        d.fs.script_sync([SyncAct::Block]);
+        let (p1, b1) = d.t.send(d.t.post("/discord/hold/ok", "{}")).await.unwrap();
+        assert!(unavailable(&p1, &b1), "async={async_mode}: {p1:?}");
+        assert_eq!(d.sink.health(), crate::durable::Health::Stuck);
+        // A flood now fails fast: no `write_timeout_ms` per request.
+        let t0 = Instant::now();
+        let mut handles = Vec::new();
+        for i in 0..300 {
+            handles.push(d.t.spawn(d.t.post("/discord/hold/ok", &format!("{{\"n\":{i}}}"))));
+        }
+        for h in handles {
+            let (p, b) = h.await.unwrap().unwrap();
+            assert!(unavailable(&p, &b), "async={async_mode}: {p:?}");
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "300 refusals took {:?}",
+            t0.elapsed()
+        );
+        // The approval plane answers within 200 ms during the stall.
+        let table = Arc::clone(&d.t.app.hold);
+        let probe = tokio::task::spawn_blocking(move || {
+            let t0 = Instant::now();
+            assert_eq!(table.list().len(), 1);
+            assert_eq!(table.reserved_len(), 0);
+            t0.elapsed()
+        });
+        let took = probe.await.unwrap();
+        assert!(took < Duration::from_millis(200), "{took:?}");
+        assert_eq!(d.t.app.hold.deny(&id1, "alice"), DenyResult::Denied);
+        let _ = h1.await;
+        // Nothing reached the upstream and nothing was left reserved.
+        assert_eq!(d.t.app.hold.reserved_len(), 0);
+        d.fs.release(Release::Ok);
+        d.t.app.hold.drain_pending();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_flood_of_read_outcomes_on_stdout_does_not_change_the_files_byte_count() {
+    let mock = Mock::start().await;
+    let d = Dt::new("durable-read-flood", &mock.up, false).await;
+    let before = file_bytes(&d.fs);
+    let lines_before = d.t.text().len();
+    for _ in 0..300 {
+        let req =
+            d.t.builder(&d.t.key, "GET", "/discord/me")
+                .body(Body::empty())
+                .unwrap();
+        let (p, _) = d.t.send(req).await.unwrap();
+        assert_eq!(p.status, 200);
+    }
+    assert!(
+        d.t.text().len() > lines_before,
+        "the reads were audited on stdout"
+    );
+    assert_eq!(file_bytes(&d.fs), before, "the file did not grow");
+}

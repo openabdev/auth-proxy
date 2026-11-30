@@ -18,6 +18,8 @@ pub mod writer;
 pub(crate) mod fault;
 
 #[cfg(test)]
+mod load_tests;
+#[cfg(test)]
 mod segment_tests;
 #[cfg(test)]
 pub(crate) mod writer_tests;
@@ -162,6 +164,13 @@ impl DurableSink {
     /// How long shutdown waits for the writer and for open forward claims.
     pub fn shutdown_grace(&self) -> std::time::Duration {
         self.shared.params.shutdown_grace
+    }
+
+    /// Test hook: (queued jobs, most bytes they can hold, writer threads started).
+    #[cfg(test)]
+    pub(crate) fn stats(&self) -> (usize, usize, u64) {
+        let (n, b) = self.shared.queue_stats();
+        (n, b, self.shared.writer_starts.load(Ordering::SeqCst))
     }
 
     /// Highest `seq` acknowledged durable in this boot.

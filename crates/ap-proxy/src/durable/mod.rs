@@ -93,9 +93,10 @@ impl DurableSink {
         let shared = Arc::new(Shared::new(params, boot));
         let first = Record::start(prev.as_str()).map_err(|_| StartupError::FirstRecord)?;
         let line = first.line(&shared.envelope(1));
-        if line.len() > shared.params.max_record_bytes
-            || used.saturating_add(line.len() as u64) > shared.params.max_total_bytes
-        {
+        if used.saturating_add(line.len() as u64) > shared.params.max_total_bytes {
+            return Err(StartupError::QuotaReached);
+        }
+        if line.len() > shared.params.max_record_bytes {
             return Err(StartupError::FirstRecord);
         }
         writer::write_first(backend.as_mut(), line.as_bytes())

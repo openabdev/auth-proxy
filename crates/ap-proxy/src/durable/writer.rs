@@ -396,7 +396,6 @@ pub const QUOTA_NOTICE: &str =
 pub type Notice = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// What the writer has to remember between jobs.
-#[allow(dead_code)] // `notice` is read by the quota latch.
 pub(crate) struct WriterState {
     pub backend: Box<dyn SinkBackend>,
     pub notice: Notice,
@@ -439,6 +438,16 @@ fn write_durably(
 }
 
 impl Shared {
+    /// A job that will not be written: counted as a failure of its class, and a non-waiting one
+    /// also as dropped. A gating requester learns through its ack.
+    fn reject(&self, job: Job, why: AppendError) {
+        self.count_failure(job.class);
+        if job.class == Class::NonWaiting {
+            self.dropped.fetch_add(1, Ordering::SeqCst);
+        }
+        self.finish(job, Err(why));
+    }
+
     fn finish(&self, job: Job, result: Ack) {
         if let Some(tx) = job.ack {
             if tx.send(result).is_err() && result.is_ok() {
@@ -464,11 +473,7 @@ impl Shared {
             q.jobs.drain(..).collect()
         };
         for j in jobs {
-            self.count_failure(j.class);
-            if j.class == Class::NonWaiting {
-                self.dropped.fetch_add(1, Ordering::SeqCst);
-            }
-            self.finish(j, Err(why));
+            self.reject(j, why);
         }
     }
 }
@@ -499,7 +504,10 @@ pub(crate) fn run(shared: Arc<Shared>, mut st: WriterState) {
             loop {
                 let failed = shared.failed.load(Ordering::SeqCst);
                 let closing = shared.closing.load(Ordering::SeqCst);
-                let retrying = failed && !closing && !shared.permanent.load(Ordering::SeqCst);
+                let retrying = failed
+                    && !closing
+                    && !shared.permanent.load(Ordering::SeqCst)
+                    && !shared.quota.load(Ordering::SeqCst);
                 let mut wait = None;
                 if retrying {
                     let due = failure.as_ref().map_or(Instant::now(), |f| f.next_retry);
@@ -545,16 +553,21 @@ fn process(shared: &Shared, st: &mut WriterState, failure: &mut Option<Failure>,
         return;
     }
     if shared.failed.load(Ordering::SeqCst) || shared.quota.load(Ordering::SeqCst) {
-        shared.count_failure(job.class);
-        shared.finish(job, Err(AppendError::Failed));
+        shared.reject(job, AppendError::Failed);
         return;
     }
     let seq = shared.assigned_seq.load(Ordering::SeqCst) + 1;
     let line = job.rec.line(&shared.envelope(seq));
     if line.len() > shared.params.max_record_bytes {
         // The requester checked an upper bound, so this is an internal error: refuse or drop.
-        shared.count_failure(job.class);
-        shared.finish(job, Err(AppendError::TooLarge));
+        shared.reject(job, AppendError::TooLarge);
+        return;
+    }
+    if st.used.saturating_add(line.len() as u64) > shared.params.max_total_bytes {
+        // The next record would exceed the quota: it is not written and takes no seq (4A item 3).
+        latch_quota(shared, st);
+        shared.reject(job, AppendError::Refused(Health::Quota));
+        shared.fail_queue(AppendError::Refused(Health::Quota));
         return;
     }
     shared.assigned_seq.store(seq, Ordering::SeqCst);
@@ -582,10 +595,17 @@ fn process(shared: &Shared, st: &mut WriterState, failure: &mut Option<Failure>,
             });
             shared.set_last_error(class);
             shared.failed.store(true, Ordering::SeqCst);
-            shared.count_failure(job.class);
-            shared.finish(job, Err(AppendError::Failed));
+            shared.reject(job, AppendError::Failed);
             shared.fail_queue(AppendError::Failed);
         }
+    }
+}
+
+/// Latch the quota until restart: no further attempt, nothing deleted, one line on stderr.
+fn latch_quota(shared: &Shared, st: &WriterState) {
+    shared.set_last_error(ErrorClass::Quota);
+    if !shared.quota.swap(true, Ordering::SeqCst) {
+        (st.notice)(QUOTA_NOTICE);
     }
 }
 
@@ -613,6 +633,11 @@ fn recover(shared: &Shared, st: &mut WriterState, failure: &mut Option<Failure>)
             *failure = None;
         }
         Err(Recovery::Retry(class)) => shared.set_last_error(class),
+        Err(Recovery::Quota) => {
+            // Latched: the sink is `Quota`, which outranks `Failed`, and nothing is retried.
+            *failure = None;
+            shared.failed.store(false, Ordering::SeqCst);
+        }
         Err(Recovery::Permanent) => {
             shared.set_last_error(ErrorClass::Open);
             shared.permanent.store(true, Ordering::SeqCst);
@@ -623,12 +648,27 @@ fn recover(shared: &Shared, st: &mut WriterState, failure: &mut Option<Failure>)
 enum Recovery {
     Retry(ErrorClass),
     Permanent,
+    Quota,
 }
 
 fn try_recover(shared: &Shared, st: &mut WriterState, f: &Failure) -> Result<(), Recovery> {
     st.backend.close_segment();
     let gap_seq = f.lost_to + 1;
     let name = segment_name(&shared.boot, gap_seq);
+    let rec = Record::gap(&GapInfo {
+        reason: f.reason,
+        errno: f.errno,
+        last_durable_seq: f.last_durable,
+        lost_to_seq: f.lost_to,
+        prev_segment: &st.segment,
+    })
+    .map_err(|_| Recovery::Retry(ErrorClass::Write))?;
+    let line = rec.line(&shared.envelope(gap_seq));
+    if st.used.saturating_add(line.len() as u64) > shared.params.max_total_bytes {
+        // A quota trip is not a recovery failure and is not retried (4.4 step 5).
+        latch_quota(shared, st);
+        return Err(Recovery::Quota);
+    }
     if let Err(e) = st.backend.create_segment(&name) {
         return Err(if e.kind() == io::ErrorKind::AlreadyExists {
             Recovery::Permanent
@@ -639,15 +679,6 @@ fn try_recover(shared: &Shared, st: &mut WriterState, f: &Failure) -> Result<(),
     st.backend
         .sync_dir()
         .map_err(|_| Recovery::Retry(ErrorClass::Open))?;
-    let rec = Record::gap(&GapInfo {
-        reason: f.reason,
-        errno: f.errno,
-        last_durable_seq: f.last_durable,
-        lost_to_seq: f.lost_to,
-        prev_segment: &st.segment,
-    })
-    .map_err(|_| Recovery::Retry(ErrorClass::Write))?;
-    let line = rec.line(&shared.envelope(gap_seq));
     shared.assigned_seq.store(gap_seq, Ordering::SeqCst);
     write_durably(st.backend.as_mut(), line.as_bytes()).map_err(|(c, _)| Recovery::Retry(c))?;
     st.used = st.used.saturating_add(line.len() as u64);

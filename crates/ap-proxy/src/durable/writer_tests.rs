@@ -710,3 +710,190 @@ async fn shutdown_does_not_wait_for_a_failed_sink_to_recover() {
     assert!(sink.shutdown().await);
     assert!(t0.elapsed() < Duration::from_millis(200));
 }
+
+// ---------------------------------------------------------------- quota latch (4A item 3)
+
+async fn size_of_start_and_held() -> (u64, u64) {
+    // A dry run on a scratch backend measures the start line and one held line.
+    let fs = MemFs::new();
+    let sink = DurableSink::start(Box::new(fs.clone()), params(), quiet()).unwrap();
+    let start_len = fs.files().values().next().unwrap().len() as u64;
+    sink.append_gating(hold_rec("held")).await.unwrap();
+    let total = fs.files().values().next().unwrap().len() as u64;
+    (start_len, total - start_len)
+}
+
+fn counting_notice() -> (Notice, Arc<AtomicU64>) {
+    let n = Arc::new(AtomicU64::new(0));
+    let n2 = Arc::clone(&n);
+    let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let l2 = Arc::clone(&lines);
+    let notice: Notice = Arc::new(move |m: &str| {
+        n2.fetch_add(1, Ordering::SeqCst);
+        l2.lock().unwrap().push(m.to_string());
+    });
+    (notice, n)
+}
+
+#[tokio::test]
+async fn the_quota_refuses_the_next_record_with_no_seq_no_gap_and_one_stderr_line() {
+    let (start_len, held_len) = size_of_start_and_held().await;
+    let fs = MemFs::new();
+    let mut p = params();
+    // Room for the start record and two held records, with a few bytes of slack for digits.
+    p.max_total_bytes = start_len + 2 * held_len + 10;
+    let (notice, notices) = counting_notice();
+    let sink = DurableSink::start(Box::new(fs.clone()), p, notice).unwrap();
+    assert_eq!(sink.append_gating(hold_rec("held")).await, Ok(2));
+    assert_eq!(sink.append_gating(hold_rec("held")).await, Ok(3));
+    let bytes_before = fs.files().values().map(|d| d.len()).sum::<usize>();
+    let calls_before = fs.calls().len();
+    // The third does not fit: refused, latched, nothing written, no seq taken.
+    assert_eq!(
+        sink.append_gating(hold_rec("held")).await,
+        Err(AppendError::Refused(Health::Quota))
+    );
+    assert_eq!(sink.health(), Health::Quota);
+    assert_eq!(sink.last_error(), ErrorClass::Quota);
+    assert_eq!(
+        fs.files().values().map(|d| d.len()).sum::<usize>(),
+        bytes_before
+    );
+    assert_eq!(
+        fs.count("write"),
+        3,
+        "start + two held; nothing for the refused one"
+    );
+    assert_eq!(
+        fs.calls().len(),
+        calls_before,
+        "no backend call for the refused record"
+    );
+    assert_eq!(sink.counters().gaps, 0);
+    assert_eq!(sink.last_durable_seq(), 3);
+    assert_eq!(notices.load(Ordering::SeqCst), 1);
+    // The latch holds after the seam reports plenty of space, and for many later requests.
+    fs.set_free_space(u64::MAX);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    for _ in 0..10 {
+        assert_eq!(
+            sink.append_gating(hold_rec("held")).await,
+            Err(AppendError::Refused(Health::Quota))
+        );
+        sink.append_non_waiting(hold_rec("completed"));
+        assert_eq!(
+            sink.append_gating_pair(hold_rec("approved"), hold_rec("forward_started"))
+                .await,
+            Err(AppendError::Refused(Health::Quota))
+        );
+    }
+    assert_eq!(sink.health(), Health::Quota);
+    assert_eq!(
+        fs.files().values().map(|d| d.len()).sum::<usize>(),
+        bytes_before
+    );
+    assert_eq!(
+        notices.load(Ordering::SeqCst),
+        1,
+        "the stderr line is printed once"
+    );
+    // Seqs are contiguous: the refused record left no hole and no gap.
+    assert_eq!(seqs(&fs), [1, 2, 3]);
+    assert_eq!(kinds(&fs), ["start", "held", "held"]);
+    assert_eq!(fs.files().len(), 1, "nothing was deleted or added");
+}
+
+#[tokio::test]
+async fn a_record_that_exactly_fits_is_written() {
+    let (start_len, held_len) = size_of_start_and_held().await;
+    let fs = MemFs::new();
+    let mut p = params();
+    p.max_total_bytes = start_len + held_len + 5; // the held line may differ by a digit or two
+    let sink = start(&fs, p);
+    assert_eq!(sink.append_gating(hold_rec("held")).await, Ok(2));
+    assert_eq!(sink.health(), Health::Healthy);
+}
+
+#[tokio::test]
+async fn queued_jobs_are_failed_and_non_waiting_ones_dropped_when_the_quota_trips() {
+    let (start_len, held_len) = size_of_start_and_held().await;
+    let fs = MemFs::new();
+    let mut p = params();
+    p.write_timeout = Duration::from_secs(5);
+    p.max_total_bytes = start_len + held_len + 5;
+    let sink = start(&fs, p);
+    fs.script_sync([SyncAct::Block]);
+    let first = {
+        let s = Arc::clone(&sink);
+        tokio::spawn(async move { s.append_gating(hold_rec("held")).await })
+    };
+    until("blocked", || fs.blocked() == 1).await;
+    sink.append_non_waiting(hold_rec("completed"));
+    let second = {
+        let s = Arc::clone(&sink);
+        tokio::spawn(async move { s.append_gating(hold_rec("held")).await })
+    };
+    until("queued", || sink.counters().queue_depth == 2).await;
+    fs.release(Release::Ok);
+    assert_eq!(first.await.unwrap(), Ok(2));
+    assert_eq!(
+        second.await.unwrap(),
+        Err(AppendError::Refused(Health::Quota))
+    );
+    assert_eq!(sink.health(), Health::Quota);
+    assert!(sink.counters().dropped >= 1);
+}
+
+#[tokio::test]
+async fn a_restart_at_the_cap_exits_and_a_restart_after_removing_segments_starts() {
+    let (start_len, held_len) = size_of_start_and_held().await;
+    let fs = MemFs::new();
+    let mut p = params();
+    p.max_total_bytes = start_len + held_len + 5;
+    let sink = start(&fs, p.clone());
+    assert!(sink.append_gating(hold_rec("held")).await.is_ok());
+    let _ = sink.append_gating(hold_rec("held")).await;
+    assert_eq!(sink.health(), Health::Quota);
+    assert!(sink.shutdown().await);
+    let files = fs.files();
+    // The directory still holds about the cap: startup refuses with the fixed error.
+    let mut full = p.clone();
+    full.max_total_bytes = files.values().map(|d| d.len() as u64).sum();
+    let fs2 = MemFs::with_files(files.clone());
+    assert_eq!(
+        DurableSink::start(Box::new(fs2.clone()), full, quiet()).err(),
+        Some(fs::StartupError::QuotaReached)
+    );
+    assert_eq!(fs2.files(), files, "a refused start writes nothing");
+    assert_eq!(fs2.count("create"), 0);
+    // The operator ships and removes the closed segments, then restarts: a new segment.
+    let fs3 = MemFs::with_files(Default::default());
+    let sink3 = DurableSink::start(Box::new(fs3.clone()), p, quiet()).unwrap();
+    assert_eq!(sink3.health(), Health::Healthy);
+    assert_eq!(fs3.files().len(), 1);
+    assert_eq!(sink3.append_gating(hold_rec("held")).await, Ok(2));
+}
+
+#[tokio::test]
+async fn a_gap_that_does_not_fit_latches_the_quota_instead_of_failing() {
+    let (start_len, held_len) = size_of_start_and_held().await;
+    let fs = MemFs::new();
+    let mut p = params();
+    p.max_total_bytes = start_len + held_len + 20; // no room for a gap after one failed record
+    let (notice, notices) = counting_notice();
+    let sink = DurableSink::start(Box::new(fs.clone()), p, notice).unwrap();
+    fs.script_sync([SyncAct::Err(libc::EIO)]);
+    assert!(sink.append_gating(hold_rec("held")).await.is_err());
+    until("quota latched", || sink.health() == Health::Quota).await;
+    assert_eq!(notices.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        fs.files().len(),
+        1,
+        "no new segment for a gap that cannot be written"
+    );
+    assert_eq!(sink.counters().gaps, 0);
+    // No retry loop: the backend sees no more calls.
+    let n = fs.calls().len();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(fs.calls().len(), n);
+}

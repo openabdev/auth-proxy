@@ -159,6 +159,11 @@ impl DurableSink {
         self.shared.last_error()
     }
 
+    /// How long shutdown waits for the writer and for open forward claims.
+    pub fn shutdown_grace(&self) -> std::time::Duration {
+        self.shared.params.shutdown_grace
+    }
+
     /// Highest `seq` acknowledged durable in this boot.
     pub fn last_durable_seq(&self) -> u64 {
         self.shared.last_durable_seq.load(Ordering::SeqCst)

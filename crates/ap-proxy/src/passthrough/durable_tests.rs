@@ -825,3 +825,303 @@ async fn a_refused_connect_leaves_forward_started_then_connect_failed() {
         assert_eq!(mock.hits(), 0);
     }
 }
+
+// ---------------------------------------------------------------- refusal wire (test 5)
+
+/// Every failure of the writer at the seam, as one name. Each makes the next gating write of the
+/// stage fail or be refused.
+const FAILURES: [&str; 8] = [
+    "write_error",
+    "short_then_error",
+    "enospc",
+    "sync_error",
+    "ack_timeout",
+    "stuck",
+    "queue_full",
+    "quota",
+];
+
+/// The sizes of the `start` line and of the file after one `held` record, measured on a dry run
+/// so the quota case can set a cap that fits exactly the records before the one to refuse.
+async fn measured_sizes() -> (u64, u64) {
+    let mock = Mock::start().await;
+    let d = Dt::new("durable-measure", &mock.up, false).await;
+    let start = d.fs.files().values().map(|f| f.len() as u64).sum();
+    let s = d.submit(false, "/discord/hold/ok", "{}").await;
+    let after_held = d.fs.files().values().map(|f| f.len() as u64).sum();
+    d.t.app.hold.drain_pending();
+    let _ = s.task.unwrap().await;
+    (start, after_held)
+}
+
+async fn failure_case(kind: &str, pair_stage: bool, async_mode: bool) {
+    use crate::durable::fault::WriteAct;
+    let (start_len, held_len) = measured_sizes().await;
+    let raw = Raw::start().await;
+    let mut p = dparams();
+    p.retry = Duration::from_secs(3600);
+    p.write_timeout = Duration::from_millis(300);
+    match kind {
+        "queue_full" => {
+            p.channel_capacity = 2;
+            p.write_timeout = Duration::from_secs(10);
+        }
+        "quota" => {
+            // The cap fits the records before the one that is refused, and not that one.
+            p.max_total_bytes = if pair_stage {
+                held_len + 20
+            } else {
+                start_len + 20
+            };
+        }
+        _ => {}
+    }
+    let tag = format!("durable-refuse-{kind}");
+    let d = Dt::with(&tag, &raw.up, async_mode, p, Opts::default()).await;
+    // The held record is written first when the failure is for the pair.
+    let s = if pair_stage {
+        Some(d.submit(async_mode, "/discord/hold/ok", "{}").await)
+    } else {
+        None
+    };
+    let skip = usize::from(pair_stage);
+    let ok = || vec![WriteAct::Ok; skip];
+    let ok_sync = || vec![SyncAct::Ok; skip];
+    match kind {
+        "write_error" => {
+            d.fs.script_write(ok().into_iter().chain([WriteAct::Err(libc::EIO)]))
+        }
+        "short_then_error" => d.fs.script_write(
+            ok().into_iter()
+                .chain([WriteAct::ShortThenErr(10, libc::EIO)]),
+        ),
+        "enospc" => {
+            d.fs.script_write(ok().into_iter().chain([WriteAct::Err(libc::ENOSPC)]))
+        }
+        "sync_error" => {
+            d.fs.script_sync(ok_sync().into_iter().chain([SyncAct::Err(libc::EIO)]))
+        }
+        "ack_timeout" => {
+            d.fs.script_sync(ok_sync().into_iter().chain([SyncAct::Block]))
+        }
+        "stuck" => {
+            d.fs.script_sync([SyncAct::Block]);
+            d.sink.append_non_waiting(side_record("completed"));
+            until("writer blocked", || d.fs.blocked() == 1).await;
+            until("stuck", || d.sink.health() == crate::durable::Health::Stuck).await;
+        }
+        "queue_full" => {
+            d.fs.script_sync([SyncAct::Block]);
+            // One job is in the writer (taken before the next is queued), two fill the queue.
+            let sink = Arc::clone(&d.sink);
+            tokio::spawn(async move { sink.append_gating(side_record("held")).await });
+            until("writer blocked", || d.fs.blocked() == 1).await;
+            for _ in 0..2 {
+                let sink = Arc::clone(&d.sink);
+                tokio::spawn(async move { sink.append_gating(side_record("held")).await });
+            }
+            until("queue full", || d.sink.counters().queue_depth == 2).await;
+        }
+        "quota" => {}
+        other => panic!("{other}"),
+    }
+    let t0 = Instant::now();
+    let case = format!("{kind} pair={pair_stage} async={async_mode}");
+    if let Some(s) = s {
+        let result = d.t.app.hold.approve(&s.id, "alice").await;
+        assert!(
+            matches!(
+                result,
+                ApproveResult::AuditUnavailable | ApproveResult::ApprovedUnconfirmed
+            ),
+            "{case}: {result:?}"
+        );
+        if let Some(task) = s.task {
+            let (p, b) = task.await.unwrap().unwrap();
+            assert!(unavailable(&p, &b), "{case}: {p:?} {b:?}");
+        }
+        if let Some(tok) = &s.token {
+            d.poll_until(tok, "send_failed").await;
+        }
+    } else {
+        let (p, b) = d.t.send(d.t.post("/discord/hold/ok", "{}")).await.unwrap();
+        assert!(unavailable(&p, &b), "{case}: {p:?} {b:?}");
+        assert_eq!(d.t.app.hold.pending_len(), 0, "{case}");
+        assert_eq!(
+            d.t.app.polls.pending_len(),
+            0,
+            "{case}: a poll token exists"
+        );
+    }
+    // The fast-fail kinds answer at once.
+    if matches!(kind, "stuck" | "queue_full" | "quota") {
+        assert!(
+            t0.elapsed() < Duration::from_millis(250),
+            "{case}: {:?}",
+            t0.elapsed()
+        );
+    }
+    if kind == "ack_timeout" || kind == "stuck" || kind == "queue_full" {
+        // A late success of the blocked write must not send a refused request.
+        d.fs.release(Release::Ok);
+    }
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(
+        raw.accepted.load(Ordering::SeqCst),
+        0,
+        "{case}: a connection was opened"
+    );
+    assert_eq!(
+        raw.bytes.load(Ordering::SeqCst),
+        0,
+        "{case}: a request byte was sent"
+    );
+    assert_eq!(d.t.app.hold.claiming_len(), 0, "{case}");
+    assert_eq!(d.t.app.hold.reserved_len(), 0, "{case}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_writer_failure_gives_the_exact_503_and_sends_nothing_on_both_paths() {
+    for kind in FAILURES {
+        for pair_stage in [false, true] {
+            for async_mode in [false, true] {
+                failure_case(kind, pair_stage, async_mode).await;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_refusal_is_not_distinguishable_by_cause() {
+    // Same status, header and body for a write error and for a quota refusal.
+    let (start_len, _) = measured_sizes().await;
+    let mut seen = Vec::new();
+    for quota in [false, true] {
+        let mock = Mock::start().await;
+        let mut p = dparams();
+        p.retry = Duration::from_secs(3600);
+        if quota {
+            p.max_total_bytes = start_len + 20;
+        }
+        let d = Dt::with("durable-cause", &mock.up, false, p, Opts::default()).await;
+        if !quota {
+            d.fs.script_write([crate::durable::fault::WriteAct::Err(libc::EIO)]);
+        }
+        let (p, b) = d.t.send(d.t.post("/discord/hold/ok", "{}")).await.unwrap();
+        let mut headers: Vec<_> = p
+            .headers
+            .iter()
+            .map(|(n, v)| (n.as_str().to_string(), v.as_bytes().to_vec()))
+            .collect();
+        headers.sort();
+        seen.push((p.status.as_u16(), headers, b.to_vec()));
+    }
+    assert_eq!(seen[0], seen[1]);
+    assert_eq!(
+        String::from_utf8_lossy(&seen[0].2),
+        r#"{"ap_decision":"unavailable","code":"audit_unavailable"}"#
+    );
+}
+
+// ---------------------------------------------------------------- order (test 6)
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_order_of_durability_connect_and_first_byte_is_held_by_stamps() {
+    for async_mode in [false, true] {
+        let clock = Arc::new(AtomicU64::new(0));
+        let raw = Raw::start_stamped(Some(Arc::clone(&clock))).await;
+        let fs = MemFs::with_clock(Arc::clone(&clock));
+        let sink = start_sink(&fs, dparams());
+        let o = Opts {
+            durable: Some(Arc::clone(&sink)),
+            route_extra: if async_mode {
+                ASYNC_MODE.to_string()
+            } else {
+                String::new()
+            },
+            ..Opts::default()
+        };
+        let d = Dt {
+            t: Ht::with("durable-order", &raw.up, o).await,
+            fs,
+            sink,
+        };
+        let s = d
+            .submit(async_mode, "/discord/hold/ok", r#"{"order":1}"#)
+            .await;
+        assert_eq!(
+            raw.accept_stamp.load(Ordering::SeqCst),
+            0,
+            "no connect before approval"
+        );
+        assert_eq!(
+            d.t.app.hold.approve(&s.id, "alice").await,
+            ApproveResult::Success
+        );
+        until("first byte", || raw.byte_stamp.load(Ordering::SeqCst) > 0).await;
+        // The `sync_data` calls, in order: start, held, then the pair (one sync for both).
+        let syncs: Vec<u64> =
+            d.fs.log()
+                .into_iter()
+                .filter(|(_, c)| matches!(c, crate::durable::fault::Call::SyncData))
+                .map(|(stamp, _)| stamp)
+                .collect();
+        // A later `completed` may add a fourth; the first three are the ones that gate.
+        assert!(
+            syncs.len() >= 3,
+            "start, held, approved+forward_started: {syncs:?}"
+        );
+        let (held_sync, pair_sync) = (syncs[1], syncs[2]);
+        let (accept, byte) = (
+            raw.accept_stamp.load(Ordering::SeqCst),
+            raw.byte_stamp.load(Ordering::SeqCst),
+        );
+        assert!(held_sync < pair_sync, "held is durable before the pair");
+        assert!(
+            pair_sync < accept,
+            "forward_started durable before the TCP accept: {syncs:?} {accept}"
+        );
+        assert!(accept < byte, "accept before the first request byte");
+        // The raw upstream never answers: end the handler instead of waiting for a response.
+        if let Some(task) = s.task {
+            task.abort();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_connects_while_the_pair_sync_is_blocked_and_the_connect_follows_its_release() {
+    for async_mode in [false, true] {
+        let raw = Raw::start().await;
+        let mut p = dparams();
+        p.write_timeout = Duration::from_secs(6);
+        let d = Dt::with(
+            "durable-order-blocked",
+            &raw.up,
+            async_mode,
+            p,
+            Opts::default(),
+        )
+        .await;
+        let s = d.submit(async_mode, "/discord/hold/ok", "{}").await;
+        d.fs.script_sync([SyncAct::Block]);
+        let table = Arc::clone(&d.t.app.hold);
+        let id = s.id.clone();
+        let approve = tokio::spawn(async move { table.approve(&id, "alice").await });
+        until("pair sync blocked", || d.fs.blocked() == 1).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(
+            raw.accepted.load(Ordering::SeqCst),
+            0,
+            "connected before forward_started was durable"
+        );
+        assert_eq!(raw.bytes.load(Ordering::SeqCst), 0);
+        d.fs.release(Release::Ok);
+        until("connect after the release", || {
+            raw.accepted.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        let _ = approve.await;
+        let _ = s;
+    }
+}

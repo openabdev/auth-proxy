@@ -504,6 +504,12 @@ a passthrough-only config has no per-UID rules"
     // accepted meets the closed table at `claim_start`.
     let _ = shutdown.send(true);
     app.hold.drain_pending();
+    // `fail_closed`: a forward that is claiming (`approved` and `forward_started` on their way to
+    // disk) either finishes its claim or is not sent; wait for open claims for at most the grace
+    // (design 4.2).
+    if let Some(d) = &app.durable {
+        let _ = app.hold.wait_claims(d.shutdown_grace()).await;
+    }
     let wait = std::time::Duration::from_secs(pt.request_deadline_secs)
         .saturating_add(std::time::Duration::from_secs(2));
     // Detached async forwards count too: the 202 released their connection permit already.

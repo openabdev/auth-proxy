@@ -1209,3 +1209,160 @@ async fn a_flood_of_read_outcomes_on_stdout_does_not_change_the_files_byte_count
     );
     assert_eq!(file_bytes(&d.fs), before, "the file did not grow");
 }
+
+// ---------------------------------------------------------------- canary (test 9, design 6.2)
+
+const C_QUERY: &str = "CANARYQUERY-7f3a";
+const C_BODY: &str = "CANARYBODY-7f3a";
+const C_TARGET: &str = "CANARYTARGET-7f3a";
+const C_PATH_TAIL: &str = "CANARYPATHTAIL-7f3a";
+
+fn canary_request(d: &Dt) -> Request<Body> {
+    let body = format!(r#"{{"c":"{C_BODY}"}}"#);
+    // The oversized path carries its canary past the 256-byte cut, the oversized target past 128.
+    let path = format!("/discord/hold/{}{C_PATH_TAIL}?q={C_QUERY}", "a".repeat(400));
+    d.t.builder(&d.t.key, "POST", &path)
+        .header("content-type", "application/json")
+        .header("content-length", body.len())
+        .header("x-amz-target", format!("{C_TARGET}{}", "t".repeat(400)))
+        .body(Body::from(body))
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_canary_is_in_no_sink_file_no_stderr_line_and_no_health_text() {
+    use crate::durable::fault::WriteAct;
+    for async_mode in [false, true] {
+        let mock = Mock::start().await;
+        let fs = MemFs::new();
+        let stderr: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let notice: crate::durable::Notice = {
+            let s = Arc::clone(&stderr);
+            Arc::new(move |m| s.lock().unwrap().push(m.to_string()))
+        };
+        let mut p = dparams();
+        p.write_timeout = Duration::from_millis(200);
+        p.retry = Duration::from_millis(20);
+        let sink = DurableSink::start(Box::new(fs.clone()), p, notice).expect("sink starts");
+        let mut o = Opts::default();
+        o.durable = Some(Arc::clone(&sink));
+        if async_mode {
+            o.route_extra = ASYNC_MODE.to_string();
+        }
+        let d = Dt {
+            t: Ht::with("durable-canary", &mock.up, o).await,
+            fs: fs.clone(),
+            sink: Arc::clone(&sink),
+        };
+        let healthy = || {
+            until("healthy", || {
+                d.sink.health() == crate::durable::Health::Healthy
+            })
+        };
+        // A healthy hold and approval first, so the success path is searched too.
+        let h = d.t.spawn(canary_request(&d));
+        let id = d.held(1).await;
+        until("pending", || {
+            d.t.app.hold.state(&id) == Some(State::Pending)
+        })
+        .await;
+        assert_eq!(
+            d.t.app.hold.approve(&id, "alice").await,
+            crate::hold::ApproveResult::Success
+        );
+        let _ = h.await;
+        // Every failure of 4.3 on the `held` write: sync error, write error, ENOSPC, short write
+        // then error, an ack timeout.
+        for act in 0..5 {
+            d.fs.clear_faults();
+            healthy().await;
+            match act {
+                0 => d.fs.script_sync([SyncAct::Err(libc::EIO)]),
+                1 => d.fs.script_write([WriteAct::Err(libc::EIO)]),
+                2 => d.fs.script_write([WriteAct::Err(libc::ENOSPC)]),
+                3 => d.fs.script_write([WriteAct::ShortThenErr(20, libc::EIO)]),
+                _ => d.fs.script_sync([SyncAct::Block]),
+            }
+            let (pp, b) = d.t.send(canary_request(&d)).await.unwrap();
+            assert!(unavailable(&pp, &b), "act {act}: {pp:?}");
+            if act == 4 {
+                // The sink is `Stuck`: a refusal without waiting, then release.
+                let (pp, b) = d.t.send(canary_request(&d)).await.unwrap();
+                assert!(unavailable(&pp, &b));
+                d.fs.release(Release::Ok);
+            }
+        }
+        healthy().await;
+        // The quota latch: a second sink over the same kind of file with a tiny cap.
+        let fs2 = MemFs::new();
+        let mut p2 = dparams();
+        p2.max_total_bytes = 700;
+        let sink2 = DurableSink::start(
+            Box::new(fs2.clone()),
+            p2,
+            Arc::new({
+                let s = Arc::clone(&stderr);
+                move |m| s.lock().unwrap().push(m.to_string())
+            }),
+        )
+        .expect("quota sink starts");
+        let mut o2 = Opts::default();
+        o2.durable = Some(Arc::clone(&sink2));
+        if async_mode {
+            o2.route_extra = ASYNC_MODE.to_string();
+        }
+        let d2 = Dt {
+            t: Ht::with("durable-canary-quota", &mock.up, o2).await,
+            fs: fs2.clone(),
+            sink: sink2,
+        };
+        for _ in 0..3 {
+            let _ = d2.t.send(canary_request(&d2)).await;
+        }
+        assert_eq!(d2.sink.health(), crate::durable::Health::Quota);
+        // Search the serialized output of both sinks, stderr, the health text and stdout.
+        let mut hay = String::new();
+        for f in [&d.fs, &d2.fs] {
+            for data in f.files().values() {
+                hay.push_str(&String::from_utf8_lossy(data));
+            }
+        }
+        hay.push_str(&stderr.lock().unwrap().join("\n"));
+        hay.push_str(&format!(
+            "{:?} {:?} {:?} {:?}",
+            d.sink.health(),
+            d.sink.counters(),
+            d.sink.last_error(),
+            d2.sink.health()
+        ));
+        // The sink files, stderr and the health text must not hold the path tail. Stdout is the
+        // legacy best-effort stream (its path is not cut, as today), so it is searched for the
+        // credential-class values only.
+        let files_only = hay.clone();
+        assert!(
+            !files_only.contains(C_PATH_TAIL),
+            "async={async_mode}: path tail in a file"
+        );
+        hay.push_str(&d.t.text());
+        hay.push_str(&d2.t.text());
+        let needles = [
+            C_QUERY,
+            C_BODY,
+            C_TARGET,
+            SENTINEL,
+            d.t.key.as_str(),
+            d.t.other_key.as_str(),
+            d2.t.key.as_str(),
+        ];
+        for n in needles {
+            assert!(!hay.contains(n), "async={async_mode}: {n} leaked");
+        }
+        // The searched output is not empty: the path is there, cut to its bound with a marker.
+        assert!(hay.contains("\"kind\":\"held\""), "{hay}");
+        assert!(
+            hay.contains("..."),
+            "an oversized path is cut with a marker"
+        );
+        d.t.app.hold.drain_pending();
+    }
+}

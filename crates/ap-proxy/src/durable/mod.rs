@@ -1,14 +1,236 @@
 //! Durable, fail-closed audit for held writes (`docs/design/durable-audit.md`, stage 1).
 //!
-//! `backend` is the storage seam, `failpoints` the test-only kill and pause points, and `fault`
-//! the in-memory backend that injects faults in tests.
+//! `backend` is the storage seam, `fs` the secure file backend and the startup checks, `record`
+//! the record kinds and the size cap, `writer` the dedicated thread and its queue, `failpoints`
+//! the test-only kill and pause points, and `fault` the in-memory backend that injects faults in
+//! tests. `DurableSink` is the handle the request path holds.
 
 pub mod backend;
 pub mod failpoints;
 pub mod fs;
 pub mod record;
+pub mod writer;
 
 // A test fixture: not every knob is used by every test.
 #[cfg(test)]
 #[allow(dead_code)]
 pub(crate) mod fault;
+
+#[cfg(test)]
+mod writer_tests;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use tokio::sync::oneshot;
+
+use backend::{segment_name, SinkBackend};
+use fs::StartupError;
+use record::Record;
+use writer::{Ack, Class, Job, Shared, WriterState};
+pub use writer::{AppendError, Counters, ErrorClass, Health, Notice, Params};
+
+/// Sets the cancel flag of a job when the request future is dropped while it waits (a client
+/// disconnect), so the writer skips a job it has not taken yet (4.2).
+struct CancelOnDrop {
+    flag: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.flag.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+/// The durable sink: a handle to the writer thread. Cheap to share behind an `Arc`.
+pub struct DurableSink {
+    shared: Arc<Shared>,
+}
+
+fn random_boot() -> String {
+    let mut b = [0u8; 8];
+    getrandom::getrandom(&mut b).expect("operating system random source failed");
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+impl DurableSink {
+    /// Start over `backend`: scan, create the first segment of this boot, sync the directory,
+    /// write and sync the `start` record, then run the writer (4.5, 4.8). Any failure is a startup
+    /// error, so the process exits before it listens.
+    pub fn start(
+        mut backend: Box<dyn SinkBackend>,
+        params: Params,
+        notice: Notice,
+    ) -> Result<Arc<DurableSink>, StartupError> {
+        let used = backend
+            .used_bytes()
+            .map_err(|e| StartupError::Scan(e.kind()))?;
+        if used >= params.max_total_bytes {
+            return Err(StartupError::QuotaReached);
+        }
+        let prev = backend
+            .prev_tail()
+            .map_err(|e| StartupError::Scan(e.kind()))?;
+        let boot = random_boot();
+        let name = segment_name(&boot, 1);
+        backend.create_segment(&name).map_err(|e| {
+            if let Some(c) = fs::segment_check_of(&e) {
+                StartupError::Segment(c)
+            } else if e.kind() == std::io::ErrorKind::AlreadyExists {
+                StartupError::SegmentExists
+            } else {
+                StartupError::SegmentCreate(e.kind())
+            }
+        })?;
+        backend
+            .sync_dir()
+            .map_err(|e| StartupError::DirSync(e.kind()))?;
+        let shared = Arc::new(Shared::new(params, boot));
+        let first = Record::start(prev.as_str()).map_err(|_| StartupError::FirstRecord)?;
+        let line = first.line(&shared.envelope(1));
+        if line.len() > shared.params.max_record_bytes
+            || used.saturating_add(line.len() as u64) > shared.params.max_total_bytes
+        {
+            return Err(StartupError::FirstRecord);
+        }
+        writer::write_first(backend.as_mut(), line.as_bytes())
+            .map_err(|_| StartupError::FirstRecord)?;
+        shared.assigned_seq.store(1, Ordering::SeqCst);
+        shared.last_durable_seq.store(1, Ordering::SeqCst);
+        let st = WriterState {
+            backend,
+            notice,
+            segment: name,
+            used: used + line.len() as u64,
+        };
+        let sh = Arc::clone(&shared);
+        std::thread::Builder::new()
+            .name("audit-writer".into())
+            .spawn(move || writer::run(sh, st))
+            .map_err(|_| StartupError::Spawn)?;
+        Ok(Arc::new(DurableSink { shared }))
+    }
+
+    /// The boot id of this process (16 hex characters).
+    pub fn boot(&self) -> &str {
+        &self.shared.boot
+    }
+
+    pub fn health(&self) -> Health {
+        self.shared.health()
+    }
+
+    pub fn counters(&self) -> Counters {
+        self.shared.counters()
+    }
+
+    pub fn last_error(&self) -> ErrorClass {
+        self.shared.last_error()
+    }
+
+    /// Highest `seq` acknowledged durable in this boot.
+    pub fn last_durable_seq(&self) -> u64 {
+        self.shared.last_durable_seq.load(Ordering::SeqCst)
+    }
+
+    fn check(&self, rec: &Record) -> Result<(), AppendError> {
+        rec.check_size(self.shared.params.max_record_bytes)
+            .map_err(|_| AppendError::TooLarge)
+    }
+
+    /// Append a gating record and wait until it is durable. Returns its `seq`. Fails at once when
+    /// the sink is not `Healthy` (4.3); otherwise waits up to `write_timeout_ms`.
+    pub async fn append_gating(&self, rec: Record) -> Result<u64, AppendError> {
+        self.check(&rec)?;
+        let (tx, rx) = oneshot::channel::<Ack>();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.shared.enqueue_gating(vec![Job {
+            rec,
+            class: Class::Gating,
+            ack: Some(tx),
+            cancel: Arc::clone(&cancel),
+        }])?;
+        self.await_ack(rx, cancel).await
+    }
+
+    /// Append two gating records (`approved`, then `forward_started`) as one pair: both slots are
+    /// reserved in one step, and the ack of the second covers both (3.3). Fails at once when the
+    /// sink is not `Healthy` or fewer than two slots are free.
+    pub async fn append_gating_pair(
+        &self,
+        first: Record,
+        second: Record,
+    ) -> Result<u64, AppendError> {
+        self.check(&first)?;
+        self.check(&second)?;
+        let (tx, rx) = oneshot::channel::<Ack>();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.shared.enqueue_gating(vec![
+            Job {
+                rec: first,
+                class: Class::Gating,
+                ack: None,
+                cancel: Arc::clone(&cancel),
+            },
+            Job {
+                rec: second,
+                class: Class::Gating,
+                ack: Some(tx),
+                cancel: Arc::clone(&cancel),
+            },
+        ])?;
+        self.await_ack(rx, cancel).await
+    }
+
+    async fn await_ack(
+        &self,
+        rx: oneshot::Receiver<Ack>,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<u64, AppendError> {
+        let mut guard = CancelOnDrop {
+            flag: cancel,
+            armed: true,
+        };
+        let out = match tokio::time::timeout(self.shared.params.write_timeout, rx).await {
+            Ok(Ok(ack)) => ack,
+            Ok(Err(_)) => Err(AppendError::Gone),
+            Err(_) => {
+                self.shared.count_timeout();
+                self.shared.set_last_error(ErrorClass::Timeout);
+                Err(AppendError::Timeout)
+            }
+        };
+        if out.is_ok() {
+            // Acknowledged: nothing to cancel.
+            guard.armed = false;
+        }
+        out
+    }
+
+    /// Queue a record without waiting (4.7). It is attempted, counted when it fails, and never
+    /// changes what the request sees.
+    pub fn append_non_waiting(&self, rec: Record) {
+        if self.check(&rec).is_err() {
+            self.shared.count_non_waiting_drop();
+            return;
+        }
+        self.shared.enqueue_non_waiting(Job {
+            rec,
+            class: Class::NonWaiting,
+            ack: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+    }
+
+    /// Stop accepting, drain the queue and wait up to `shutdown_grace_ms` (4.3). Returns whether
+    /// the writer drained. The writer thread is never joined, so a blocked sync cannot stop exit.
+    pub async fn shutdown(&self) -> bool {
+        self.shared.begin_shutdown();
+        self.shared
+            .wait_drained(self.shared.params.shutdown_grace)
+            .await
+    }
+}

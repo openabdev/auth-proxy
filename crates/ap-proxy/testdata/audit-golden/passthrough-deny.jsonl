@@ -1,0 +1,1 @@
+{"identity":"muse-pilot","session":null,"generation":null,"route":"discord","method":"POST","path":"/hold/ok","aws_target":null,"decision":"deny","code":"policy_denied","status":403,"duration_ms":12}

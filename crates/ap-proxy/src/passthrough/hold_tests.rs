@@ -47,6 +47,10 @@ mod leak_tests;
 #[path = "async_tests.rs"]
 mod async_tests;
 
+// `best_effort` audit bytes of whole flows, pinned against golden files.
+#[path = "golden_flow_tests.rs"]
+mod golden_flow_tests;
+
 // ---------------------------------------------------------------- mock upstreams
 
 #[derive(Clone, Debug)]

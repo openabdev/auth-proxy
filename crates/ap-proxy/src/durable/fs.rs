@@ -257,12 +257,22 @@ fn openat_dir(parent: RawFd, name: &CString) -> io::Result<OwnedFd> {
 }
 
 /// True when `name` under `parent` is a symlink.
+/// `mode_t` is `u16` on macOS and `u32` on Linux; this widens it without a cast lint on either.
+#[allow(clippy::unnecessary_cast)]
+fn mode_u32(m: libc::mode_t) -> u32 {
+    m as u32
+}
+
+fn file_type_is(st: &libc::stat, kind: libc::mode_t) -> bool {
+    mode_u32(st.st_mode) & mode_u32(libc::S_IFMT) == mode_u32(kind)
+}
+
 fn is_symlink_at(parent: RawFd, name: &CString) -> bool {
     // SAFETY: a zeroed `stat` is a valid output buffer for `fstatat`.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: pointers are valid for the call.
     let r = unsafe { libc::fstatat(parent, name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
-    r == 0 && (st.st_mode as u32 & libc::S_IFMT as u32) == libc::S_IFLNK as u32
+    r == 0 && file_type_is(&st, libc::S_IFLNK)
 }
 
 fn fstat_fd(fd: RawFd) -> io::Result<libc::stat> {
@@ -485,7 +495,7 @@ impl SinkBackend for FsBackend {
         let mut total = 0u64;
         for name in self.entries()? {
             let st = self.stat_at(&name)?;
-            if (st.st_mode as u32 & libc::S_IFMT as u32) == libc::S_IFREG as u32 {
+            if file_type_is(&st, libc::S_IFREG) {
                 total = total.saturating_add(st.st_size as u64);
             }
         }
@@ -496,7 +506,7 @@ impl SinkBackend for FsBackend {
         let mut newest: Option<((i64, i64), String)> = None;
         for name in self.entries()? {
             let st = self.stat_at(&name)?;
-            if (st.st_mode as u32 & libc::S_IFMT as u32) != libc::S_IFREG as u32 {
+            if !file_type_is(&st, libc::S_IFREG) {
                 continue;
             }
             #[allow(clippy::unnecessary_cast)]
@@ -551,10 +561,10 @@ impl SinkBackend for FsBackend {
         let file = File::from(unsafe { OwnedFd::from_raw_fd(fd) });
         let st = fstat_fd(file.as_raw_fd())?;
         let seg = SegStat {
-            is_regular: (st.st_mode as u32 & libc::S_IFMT as u32) == libc::S_IFREG as u32,
+            is_regular: file_type_is(&st, libc::S_IFREG),
             uid: st.st_uid,
             gid: st.st_gid,
-            mode: st.st_mode as u32 & 0o7777,
+            mode: mode_u32(st.st_mode) & 0o7777,
             nlink: st.st_nlink as u64,
         };
         check_segment_stat(&seg, self.euid, self.egid, self.dir_gid)

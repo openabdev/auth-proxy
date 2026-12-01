@@ -81,6 +81,13 @@ jobs:
             echo "test hook strings found in the release ap-runtime-shim"; exit 1
           fi
 
+      - name: A release build with audit-failpoints is rejected
+        run: |
+          if cargo build --release -p ap-proxy --features audit-failpoints --target-dir target/failpoints-release >failpoints-release.log 2>&1; then
+            echo "a release build with audit-failpoints succeeded"; exit 1
+          fi
+          grep -q "audit-failpoints feature is test-only" failpoints-release.log || { cat failpoints-release.log; echo "rejected for another reason"; exit 1; }
+
       - name: ap-egress does not depend on ap-broker
         run: |
           if cargo tree -p ap-egress -i ap-broker >/dev/null 2>&1; then

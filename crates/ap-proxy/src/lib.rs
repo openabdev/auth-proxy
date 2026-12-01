@@ -3,6 +3,12 @@
 //! `run` starts the process: it loads and validates the config, binds the agent listener and the
 //! two Unix sockets, and serves until one of them stops. Startup failures return exit code 2.
 
+// The audit-failpoints feature adds environment-controlled SIGKILL and pause points and turns off the
+// filesystem check of the audit sink. It exists for tests and must not reach a release build, whether
+// by `--features` or `--all-features`.
+#[cfg(all(feature = "audit-failpoints", not(debug_assertions)))]
+compile_error!("the audit-failpoints feature is test-only and cannot be built without debug assertions (release profile)");
+
 pub mod admin_http;
 pub mod approval;
 pub mod async_poll;

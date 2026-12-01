@@ -332,24 +332,25 @@ impl FsBackend {
         }
         // SAFETY: `dp` is a valid directory stream until `closedir`.
         unsafe { libc::rewinddir(dp) };
-        let mut names = Vec::new();
-        loop {
+        let res = drain_entries(|| {
+            clear_errno();
             // SAFETY: `dp` is valid; the single writer thread is the only caller of readdir.
             let ent = unsafe { libc::readdir(dp) };
             if ent.is_null() {
-                break;
+                // NULL is end of stream only when errno stayed clear; otherwise the scan was cut.
+                let e = io::Error::last_os_error();
+                return match e.raw_os_error() {
+                    Some(0) | None => Ok(None),
+                    Some(_) => Err(e),
+                };
             }
             // SAFETY: `d_name` is a NUL-terminated array in the returned entry.
             let name = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) };
-            if let Ok(s) = name.to_str() {
-                if is_segment_name(s) {
-                    names.push(s.to_string());
-                }
-            }
-        }
+            Ok(Some(name.to_str().ok().map(str::to_string)))
+        });
         // SAFETY: closes the stream and the duplicate.
         unsafe { libc::closedir(dp) };
-        Ok(names)
+        res
     }
 
     fn stat_at(&self, name: &str) -> io::Result<libc::stat> {
@@ -366,6 +367,38 @@ impl FsBackend {
             )
         })?;
         Ok(st)
+    }
+}
+
+/// Collect the segment names from a directory stream. A read error ends the scan with that error:
+/// a truncated listing must never look like a complete one (it would undercount the quota and
+/// pick the wrong previous segment).
+fn drain_entries<F>(mut next: F) -> io::Result<Vec<String>>
+where
+    F: FnMut() -> io::Result<Option<Option<String>>>,
+{
+    let mut names = Vec::new();
+    while let Some(ent) = next()? {
+        if let Some(s) = ent {
+            if is_segment_name(&s) {
+                names.push(s);
+            }
+        }
+    }
+    Ok(names)
+}
+
+fn clear_errno() {
+    // SAFETY: the errno location is thread-local and always valid.
+    unsafe {
+        #[cfg(target_os = "linux")]
+        {
+            *libc::__errno_location() = 0;
+        }
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+        {
+            *libc::__error() = 0;
+        }
     }
 }
 
@@ -824,6 +857,31 @@ mod tests {
                     "{n:?}"
                 );
             }
+        }
+
+        #[test]
+        fn a_mid_scan_read_error_is_an_error_not_a_short_listing() {
+            let mut n = 0;
+            let r = super::drain_entries(|| {
+                n += 1;
+                match n {
+                    1 => Ok(Some(Some("audit.a.00000000000000000001.jsonl".to_string()))),
+                    _ => Err(io::Error::from_raw_os_error(libc::EIO)),
+                }
+            });
+            assert_eq!(r.unwrap_err().raw_os_error(), Some(libc::EIO));
+            let mut n = 0;
+            let ok = super::drain_entries(|| {
+                n += 1;
+                match n {
+                    1 => Ok(Some(Some("audit.a.00000000000000000001.jsonl".to_string()))),
+                    2 => Ok(Some(None)),
+                    3 => Ok(Some(Some("unrelated".to_string()))),
+                    _ => Ok(None),
+                }
+            })
+            .unwrap();
+            assert_eq!(ok.len(), 1);
         }
 
         #[test]

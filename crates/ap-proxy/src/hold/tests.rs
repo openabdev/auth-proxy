@@ -869,6 +869,36 @@ async fn a_duplicate_is_resolved_at_commit_in_commit_order() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn duplicate_reservations_are_bounded_by_the_identity_and_table_caps() {
+    // Identity cap: with a pending entry, only `max_per_identity` duplicates may be open at once.
+    let t = table(4, 2, 0);
+    let first = held(&t, "muse", req(SECRET_AUTH, "same"));
+    let a = reserved(&t, "muse", req(SECRET_AUTH, "same"));
+    let b = reserved(&t, "muse", req(SECRET_AUTH, "same"));
+    assert_eq!(
+        t.reserve("muse", req(SECRET_AUTH, "same")).unwrap_err(),
+        Code::IdentityCap
+    );
+    assert_eq!(t.reserved_len(), 2);
+    // Releasing one frees a slot.
+    drop(a);
+    drop(reserved(&t, "muse", req(SECRET_AUTH, "same")));
+    drop((b, first));
+
+    // Table cap: duplicates of different identities share `max_total` open reservations.
+    let t = table(2, 2, 0);
+    let f1 = held(&t, "muse", req(SECRET_AUTH, "same"));
+    let f2 = held(&t, "other", req(SECRET_AUTH, "same"));
+    let a = reserved(&t, "muse", req(SECRET_AUTH, "same"));
+    let b = reserved(&t, "other", req(SECRET_AUTH, "same"));
+    assert_eq!(
+        t.reserve("muse", req(SECRET_AUTH, "same")).unwrap_err(),
+        Code::TableFull
+    );
+    drop((a, b, f1, f2));
+}
+
+#[tokio::test(start_paused = true)]
 async fn async_reservations_do_not_dedupe_and_check_caps_before_persist() {
     let t = table(2, 2, 0);
     let a = t.reserve_async("muse", req(SECRET_AUTH, "same")).unwrap();

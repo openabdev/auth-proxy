@@ -131,8 +131,9 @@ impl Table {
 
     /// Step 1 of admission on the blocking path: the closed, cooldown, duplicate and cap checks of
     /// [`Table::admit`], then a reservation that counts toward the caps. A request that duplicates
-    /// a pending entry skips the pending count, as `admit` does, but its open reservation is
-    /// bounded by the identity and table caps; the duplicate is resolved at commit.
+    /// a pending entry is counted like any other: its reservation holds a full buffered request
+    /// while the durable write runs, so pending entries plus reservations stay within the caps
+    /// (design 4.2). The duplicate is resolved at commit.
     pub fn reserve(
         self: &Arc<Self>,
         identity: &str,
@@ -149,15 +150,7 @@ impl Table {
         if g.cooldown.contains_key(identity) {
             return Err(Code::Cooldown);
         }
-        let duplicate = g
-            .pending
-            .values()
-            .any(|e| e.identity == identity && e.fingerprint == fingerprint);
-        if duplicate {
-            self.check_duplicate_caps(&g, identity)?;
-        } else {
-            self.check_caps(&g, identity)?;
-        }
+        self.check_caps(&g, identity)?;
         Ok(self.take(&mut g, identity, req, digest, fingerprint, Mode::Blocking))
     }
 
@@ -181,20 +174,6 @@ impl Table {
         }
         self.check_caps(&g, identity)?;
         Ok(self.take(&mut g, identity, req, digest, fingerprint, Mode::Async))
-    }
-
-    /// A duplicate of a pending entry replaces it at commit, so it adds no pending entry and is
-    /// exempt from the pending count. The reservation itself holds a full request while the
-    /// durable write runs, so open reservations are bounded by the same limits.
-    fn check_duplicate_caps(&self, g: &Inner, identity: &str) -> Result<(), Code> {
-        let own = g.reserved.values().filter(|i| *i == identity).count();
-        if own >= self.limits.max_per_identity {
-            return Err(Code::IdentityCap);
-        }
-        if g.reserved.len() >= self.limits.max_total {
-            return Err(Code::TableFull);
-        }
-        Ok(())
     }
 
     /// Pending entries plus reservations against the caps.

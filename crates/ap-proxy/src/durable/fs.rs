@@ -771,6 +771,40 @@ mod tests {
             );
         }
 
+        /// The real backend, the real `create_segment` and the real startup mapping: a segment
+        /// whose owner or group differs from what the proxy expects ends the start with the
+        /// segment error, before any record is written. (A real file made with mode 0600 and one
+        /// link cannot fail the mode, type or link checks, which the stat unit test covers.)
+        #[test]
+        fn a_real_segment_with_the_wrong_owner_or_group_fails_the_start() {
+            use crate::durable::{writer_tests, DurableSink};
+            for (what, owner, group) in [("owner", true, false), ("group", false, true)] {
+                let t = Tmp::new();
+                let mut b = open(&t, "audit").unwrap();
+                if owner {
+                    b.euid = b.euid.wrapping_add(1);
+                }
+                if group {
+                    b.egid = b.egid.wrapping_add(1);
+                    b.dir_gid = b.dir_gid.wrapping_add(2);
+                }
+                let err =
+                    DurableSink::start(Box::new(b), writer_tests::params(), writer_tests::quiet())
+                        .err()
+                        .unwrap_or_else(|| panic!("{what}: the start must be refused"));
+                let want = if owner {
+                    SegmentCheck::Owner
+                } else {
+                    SegmentCheck::Group
+                };
+                assert_eq!(err, StartupError::Segment(want), "{what}");
+                // Nothing was written to the segment.
+                for e in std::fs::read_dir(t.path().join("audit")).unwrap().flatten() {
+                    assert_eq!(e.metadata().unwrap().len(), 0, "{what}: no record written");
+                }
+            }
+        }
+
         #[test]
         fn dir_is_a_file_or_a_symlink() {
             let t = Tmp::new();

@@ -144,6 +144,8 @@ pub(crate) struct Job {
     pub class: Class,
     pub ack: Option<oneshot::Sender<Ack>>,
     pub cancel: Arc<AtomicBool>,
+    /// Monotonic ms (plus one) when the job was queued; set by the enqueue functions.
+    pub enq_ms: u64,
 }
 
 #[derive(Default)]
@@ -171,8 +173,12 @@ pub(crate) struct Shared {
     writes_since_gap: AtomicU64,
     quota: AtomicBool,
     closing: AtomicBool,
-    /// 0 while the writer is idle; otherwise the monotonic ms (plus one) when it took its job.
+    /// 0 while the writer is idle; otherwise the monotonic ms (plus one) at which the job it is
+    /// writing was queued, so the age includes the time that job waited for the writer.
     busy_since: AtomicU64,
+    /// 0 for an empty queue; otherwise the monotonic ms (plus one) at which the oldest queued job
+    /// was queued. Kept under the queue lock, read without it.
+    head_since: AtomicU64,
     last_error: AtomicU8,
     pub last_durable_seq: AtomicU64,
     pub assigned_seq: AtomicU64,
@@ -209,6 +215,7 @@ impl Shared {
             quota: AtomicBool::new(false),
             closing: AtomicBool::new(false),
             busy_since: AtomicU64::new(0),
+            head_since: AtomicU64::new(0),
             last_error: AtomicU8::new(0),
             last_durable_seq: AtomicU64::new(0),
             assigned_seq: AtomicU64::new(0),
@@ -284,10 +291,14 @@ impl Shared {
             // The `gap` is durable; gating waits for the readiness rule of 8.3.
             return Health::Recovering;
         }
-        let since = self.busy_since.load(Ordering::SeqCst);
-        if since != 0 {
-            let age = self.mono_ms().saturating_add(1).saturating_sub(since);
-            if Duration::from_millis(age) > self.params.write_timeout {
+        // The oldest unfinished job: the one being written, else the head of the queue. A requester
+        // times out `write_timeout` after it queued its job, so the age counts from the enqueue.
+        let now = self.mono_ms().saturating_add(1);
+        for since in [&self.busy_since, &self.head_since] {
+            let since = since.load(Ordering::SeqCst);
+            if since != 0
+                && Duration::from_millis(now.saturating_sub(since)) > self.params.write_timeout
+            {
                 return Health::Stuck;
             }
         }
@@ -345,7 +356,7 @@ impl Shared {
 
     /// Queue gating jobs, all or none. Refused at once when the sink is not `Healthy`, when it is
     /// closing, or when fewer than `jobs.len()` slots are free (4.3).
-    pub(crate) fn enqueue_gating(&self, jobs: Vec<Job>) -> Result<(), AppendError> {
+    pub(crate) fn enqueue_gating(&self, mut jobs: Vec<Job>) -> Result<(), AppendError> {
         let mut q = self.lock();
         if self.closing.load(Ordering::SeqCst) {
             self.count_refused();
@@ -360,7 +371,12 @@ impl Shared {
             self.count_refused();
             return Err(AppendError::QueueFull);
         }
+        let now = self.mono_ms().saturating_add(1);
+        for j in &mut jobs {
+            j.enq_ms = now;
+        }
         q.jobs.extend(jobs);
+        self.refresh_head(&q);
         drop(q);
         self.cv.notify_all();
         Ok(())
@@ -368,7 +384,7 @@ impl Shared {
 
     /// Queue a non-waiting record. It may use at most half of the queue (4A item 2). A record that
     /// cannot be queued is dropped and counted; the caller never learns (4.7).
-    pub(crate) fn enqueue_non_waiting(&self, job: Job) {
+    pub(crate) fn enqueue_non_waiting(&self, mut job: Job) {
         let mut q = self.lock();
         let h = self.health();
         let share = (self.params.channel_capacity / 2).max(1);
@@ -387,7 +403,9 @@ impl Shared {
             return;
         }
         q.non_waiting += 1;
+        job.enq_ms = self.mono_ms().saturating_add(1);
         q.jobs.push_back(job);
+        self.refresh_head(&q);
         drop(q);
         self.cv.notify_all();
     }
@@ -487,11 +505,25 @@ impl Shared {
         }
     }
 
+    fn refresh_head(&self, q: &Queue) {
+        self.head_since
+            .store(q.jobs.front().map_or(0, |j| j.enq_ms), Ordering::SeqCst);
+    }
+
     fn take_job(&self, q: &mut Queue) -> Option<Job> {
         let j = q.jobs.pop_front()?;
         if j.class == Class::NonWaiting {
             q.non_waiting -= 1;
         }
+        // In flight from here: `busy_since` must be set before the head moves on, so the age of
+        // this job never reads as zero in between.
+        let since = if j.cancel.load(Ordering::SeqCst) {
+            0
+        } else {
+            j.enq_ms
+        };
+        self.busy_since.store(since, Ordering::SeqCst);
+        self.refresh_head(q);
         Some(j)
     }
 
@@ -500,6 +532,7 @@ impl Shared {
         let jobs: Vec<Job> = {
             let mut q = self.lock();
             q.non_waiting = 0;
+            self.head_since.store(0, Ordering::SeqCst);
             q.jobs.drain(..).collect()
         };
         for j in jobs {
@@ -568,7 +601,10 @@ pub(crate) fn run(shared: Arc<Shared>, mut st: WriterState) {
             }
         };
         match next {
-            Next::Job(job) => process(&shared, &mut st, &mut failure, job),
+            Next::Job(job) => {
+                process(&shared, &mut st, &mut failure, job);
+                shared.busy_since.store(0, Ordering::SeqCst);
+            }
             Next::Recover => recover(&shared, &mut st, &mut failure),
             Next::Exit => break,
         }
@@ -603,9 +639,6 @@ fn process(shared: &Shared, st: &mut WriterState, failure: &mut Option<Failure>,
         return;
     }
     shared.assigned_seq.store(seq, Ordering::SeqCst);
-    shared
-        .busy_since
-        .store(shared.mono_ms().saturating_add(1), Ordering::SeqCst);
     // The failpoint of 7.1 "D written, not synced" is the `forward_started` line of a held write.
     let between =
         (job.rec.kind == Kind::ForwardStarted).then_some(super::failpoints::D_WRITTEN_NOT_SYNCED);

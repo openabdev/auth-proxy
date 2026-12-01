@@ -196,6 +196,7 @@ impl DurableSink {
             class: Class::Gating,
             ack: Some(tx),
             cancel: Arc::clone(&cancel),
+            enq_ms: 0,
         }])?;
         self.await_ack(rx, cancel).await
     }
@@ -218,12 +219,14 @@ impl DurableSink {
                 class: Class::Gating,
                 ack: None,
                 cancel: Arc::clone(&cancel),
+                enq_ms: 0,
             },
             Job {
                 rec: second,
                 class: Class::Gating,
                 ack: Some(tx),
                 cancel: Arc::clone(&cancel),
+                enq_ms: 0,
             },
         ])?;
         self.await_ack(rx, cancel).await
@@ -266,6 +269,7 @@ impl DurableSink {
             class: Class::NonWaiting,
             ack: None,
             cancel: Arc::new(AtomicBool::new(false)),
+            enq_ms: 0,
         });
     }
 

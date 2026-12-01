@@ -117,6 +117,7 @@ jobs:
           python3 tests/matrix/passthrough.py --bin target/debug --noprobe-bin target/noprobe/debug --json matrix-pt.json | tee matrix-pt.txt
 
       - name: Durable audit SIGKILL driver (audit-failpoints build, test only)
+        if: success() || failure()
         run: cargo test -p ap-proxy --features audit-failpoints,matrix-upstream --test audit_kill
 
       - name: Upload matrix results

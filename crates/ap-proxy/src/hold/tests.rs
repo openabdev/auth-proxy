@@ -850,10 +850,10 @@ async fn a_failed_persist_leaves_no_entry_no_cooldown_and_no_supersede() {
 
 #[tokio::test(start_paused = true)]
 async fn a_duplicate_is_resolved_at_commit_in_commit_order() {
-    let t = table(4, 2, 0);
+    let t = table(4, 3, 0);
     let first = held(&t, "muse", req(SECRET_AUTH, "same"));
     let first_id = first.id.clone();
-    // Two identical requests reserve while the first is pending; the caps are skipped for them.
+    // Two identical requests reserve while the first is pending; each counts toward the caps.
     let a = reserved(&t, "muse", req(SECRET_AUTH, "same"));
     let b = reserved(&t, "muse", req(SECRET_AUTH, "same"));
     let (a_id, b_id) = (a.id().to_string(), b.id().to_string());
@@ -869,33 +869,31 @@ async fn a_duplicate_is_resolved_at_commit_in_commit_order() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn duplicate_reservations_are_bounded_by_the_identity_and_table_caps() {
-    // Identity cap: with a pending entry, only `max_per_identity` duplicates may be open at once.
+async fn duplicate_reservations_count_with_pending_entries_toward_the_caps() {
+    // Identity cap: a pending entry plus its open duplicate reservations never exceed it.
     let t = table(4, 2, 0);
     let first = held(&t, "muse", req(SECRET_AUTH, "same"));
     let a = reserved(&t, "muse", req(SECRET_AUTH, "same"));
-    let b = reserved(&t, "muse", req(SECRET_AUTH, "same"));
     assert_eq!(
         t.reserve("muse", req(SECRET_AUTH, "same")).unwrap_err(),
         Code::IdentityCap
     );
-    assert_eq!(t.reserved_len(), 2);
-    // Releasing one frees a slot.
+    assert_eq!(t.reserved_len(), 1);
+    // Releasing the reservation frees the slot.
     drop(a);
     drop(reserved(&t, "muse", req(SECRET_AUTH, "same")));
-    drop((b, first));
+    drop(first);
 
-    // Table cap: duplicates of different identities share `max_total` open reservations.
+    // Table cap: a full table of pending entries refuses a duplicate reservation too.
     let t = table(2, 2, 0);
     let f1 = held(&t, "muse", req(SECRET_AUTH, "same"));
     let f2 = held(&t, "other", req(SECRET_AUTH, "same"));
-    let a = reserved(&t, "muse", req(SECRET_AUTH, "same"));
-    let b = reserved(&t, "other", req(SECRET_AUTH, "same"));
     assert_eq!(
         t.reserve("muse", req(SECRET_AUTH, "same")).unwrap_err(),
         Code::TableFull
     );
-    drop((a, b, f1, f2));
+    assert_eq!(t.reserved_len(), 0);
+    drop((f1, f2));
 }
 
 #[tokio::test(start_paused = true)]

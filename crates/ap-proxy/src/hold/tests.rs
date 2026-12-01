@@ -723,3 +723,274 @@ async fn list_returns_pending_entries_in_admission_order_and_no_decided_ones() {
     assert_eq!(t.deny(&b.id, "alice"), DenyResult::Denied);
     assert_eq!(ids(&t), vec![a.id, c.id]);
 }
+
+// ---- reserve, persist, commit and the forward claim (design 4.2) ----------------------------
+
+fn policy_yes(_: &str, _: &HeldRequest) -> bool {
+    true
+}
+
+fn policy_no(_: &str, _: &HeldRequest) -> bool {
+    false
+}
+
+fn reserved(t: &Arc<Table>, identity: &str, r: Arc<HeldRequest>) -> Reservation {
+    t.reserve(identity, r)
+        .unwrap_or_else(|c| panic!("refused: {}", c.code_str()))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reservation_counts_toward_the_caps_but_is_invisible() {
+    let t = table(2, 2, 0);
+    let r1 = reserved(&t, "muse", req(SECRET_AUTH, "1"));
+    let r2 = reserved(&t, "muse", req(SECRET_AUTH, "2"));
+    assert_eq!(t.reserved_len(), 2);
+    // Invisible: not pending, not listed, not viewable, not approvable, not denyable.
+    assert_eq!(t.pending_len(), 0);
+    assert!(t.list().is_empty());
+    assert!(t.view(r1.id()).is_none());
+    assert!(t.state(r1.id()).is_none());
+    assert_eq!(t.approve(r1.id(), "a").await, ApproveResult::NotFound);
+    assert_eq!(t.deny(r1.id(), "a"), DenyResult::NotFound);
+    assert!(!t.expire(r1.id()));
+    assert!(!t.abandon(r1.id()));
+    // Counted: the identity cap and the table cap hold with reservations alone.
+    assert_eq!(
+        t.reserve("muse", req(SECRET_AUTH, "3")).unwrap_err(),
+        Code::IdentityCap
+    );
+    assert_eq!(
+        t.reserve("other", req(SECRET_AUTH, "4")).unwrap_err(),
+        Code::TableFull
+    );
+    drop((r1, r2));
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropping_a_reservation_releases_its_slot() {
+    let t = table(1, 1, 0);
+    let r = reserved(&t, "muse", req(SECRET_AUTH, "1"));
+    assert_eq!(
+        t.reserve("muse", req(SECRET_AUTH, "2")).unwrap_err(),
+        Code::IdentityCap
+    );
+    // A cancelled handler drops its guard.
+    drop(r);
+    assert_eq!(t.reserved_len(), 0);
+    let r = reserved(&t, "muse", req(SECRET_AUTH, "2"));
+    drop(r);
+}
+
+#[tokio::test(start_paused = true)]
+async fn commit_makes_the_entry_pending_and_it_then_behaves_like_an_admitted_one() {
+    let t = table(4, 2, 0);
+    let r = reserved(&t, "muse", req(SECRET_AUTH, "1"));
+    let (id, digest) = (r.id().to_string(), r.digest().to_string());
+    let h = t.commit(r, policy_yes).expect("commit");
+    assert_eq!(
+        (h.id.as_str(), h.digest.as_str()),
+        (id.as_str(), digest.as_str())
+    );
+    assert_eq!(t.reserved_len(), 0);
+    assert_eq!(t.pending_len(), 1);
+    assert_eq!(t.state(&id), Some(State::Pending));
+    let task = handler(h, Mode::Send(Confirm::Started));
+    assert_eq!(t.approve(&id, "a").await, ApproveResult::Success);
+    assert_eq!(task.await.unwrap(), "approved");
+}
+
+#[tokio::test(start_paused = true)]
+async fn commit_after_close_rolls_back_with_shutdown() {
+    let t = table(4, 2, 0);
+    let r = reserved(&t, "muse", req(SECRET_AUTH, "1"));
+    assert_eq!(t.drain_pending(), 0, "a reservation is not drained");
+    assert_eq!(t.commit(r, policy_yes).unwrap_err(), Code::Shutdown);
+    assert_eq!(t.reserved_len(), 0);
+    assert_eq!(t.pending_len(), 0);
+    assert_eq!(
+        t.reserve("muse", req(SECRET_AUTH, "2")).unwrap_err(),
+        Code::Shutdown
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn commit_after_a_policy_change_rolls_back_with_dropped_on_reload() {
+    let t = table(4, 2, 0);
+    let r = reserved(&t, "muse", req(SECRET_AUTH, "1"));
+    assert_eq!(t.commit(r, policy_no).unwrap_err(), Code::DroppedOnReload);
+    assert_eq!(t.reserved_len(), 0);
+    assert_eq!(t.pending_len(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn reload_and_drain_never_see_a_reservation() {
+    let t = table(4, 2, 0);
+    let r = reserved(&t, "muse", req(SECRET_AUTH, "1"));
+    assert_eq!(t.drop_all(), 0);
+    assert_eq!(t.drop_unless(|_, _| false), 0);
+    assert_eq!(t.drop_identities_missing(&HashSet::new()), 0);
+    assert_eq!(t.reserved_len(), 1);
+    drop(r);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_persist_leaves_no_entry_no_cooldown_and_no_supersede() {
+    let t = table(4, 2, 60);
+    let old = held(&t, "muse", req(SECRET_AUTH, "same"));
+    let old_id = old.id.clone();
+    // A duplicate takes a reservation; persist fails, so the guard is just dropped.
+    let r = reserved(&t, "muse", req(SECRET_AUTH, "same"));
+    drop(r);
+    assert_eq!(t.state(&old_id), Some(State::Pending), "no supersede");
+    assert_eq!(t.pending_len(), 1);
+    // No cooldown either: the identity can reserve at once.
+    drop(reserved(&t, "muse", req(SECRET_AUTH, "other")));
+    drop(old);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_duplicate_is_resolved_at_commit_in_commit_order() {
+    let t = table(4, 3, 0);
+    let first = held(&t, "muse", req(SECRET_AUTH, "same"));
+    let first_id = first.id.clone();
+    // Two identical requests reserve while the first is pending; each counts toward the caps.
+    let a = reserved(&t, "muse", req(SECRET_AUTH, "same"));
+    let b = reserved(&t, "muse", req(SECRET_AUTH, "same"));
+    let (a_id, b_id) = (a.id().to_string(), b.id().to_string());
+    let ha = t.commit(a, policy_yes).expect("commit a");
+    assert_eq!(ha.superseded.as_deref(), Some(first_id.as_str()));
+    assert_eq!(t.state(&first_id), Some(State::Superseded));
+    let hb = t.commit(b, policy_yes).expect("commit b");
+    assert_eq!(hb.superseded.as_deref(), Some(a_id.as_str()));
+    assert_eq!(t.state(&a_id), Some(State::Superseded));
+    assert_eq!(t.state(&b_id), Some(State::Pending));
+    assert_eq!(t.pending_len(), 1);
+    drop((first, ha));
+}
+
+#[tokio::test(start_paused = true)]
+async fn duplicate_reservations_count_with_pending_entries_toward_the_caps() {
+    // Identity cap: a pending entry plus its open duplicate reservations never exceed it.
+    let t = table(4, 2, 0);
+    let first = held(&t, "muse", req(SECRET_AUTH, "same"));
+    let a = reserved(&t, "muse", req(SECRET_AUTH, "same"));
+    assert_eq!(
+        t.reserve("muse", req(SECRET_AUTH, "same")).unwrap_err(),
+        Code::IdentityCap
+    );
+    assert_eq!(t.reserved_len(), 1);
+    // Releasing the reservation frees the slot.
+    drop(a);
+    drop(reserved(&t, "muse", req(SECRET_AUTH, "same")));
+    drop(first);
+
+    // Table cap: a full table of pending entries refuses a duplicate reservation too.
+    let t = table(2, 2, 0);
+    let f1 = held(&t, "muse", req(SECRET_AUTH, "same"));
+    let f2 = held(&t, "other", req(SECRET_AUTH, "same"));
+    assert_eq!(
+        t.reserve("muse", req(SECRET_AUTH, "same")).unwrap_err(),
+        Code::TableFull
+    );
+    assert_eq!(t.reserved_len(), 0);
+    drop((f1, f2));
+}
+
+#[tokio::test(start_paused = true)]
+async fn async_reservations_do_not_dedupe_and_check_caps_before_persist() {
+    let t = table(2, 2, 0);
+    let a = t.reserve_async("muse", req(SECRET_AUTH, "same")).unwrap();
+    let b = t.reserve_async("muse", req(SECRET_AUTH, "same")).unwrap();
+    // The cap is refused at reserve time, so no `held` is ever persisted for it.
+    assert_eq!(
+        t.reserve_async("muse", req(SECRET_AUTH, "x")).unwrap_err(),
+        Code::IdentityCap
+    );
+    let ha = t.commit(a, policy_yes).unwrap();
+    let hb = t.commit(b, policy_yes).unwrap();
+    assert!(ha.superseded.is_none() && hb.superseded.is_none());
+    assert_eq!(t.pending_len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cooldown_refuses_a_reservation() {
+    let t = table(4, 2, 60);
+    let h = held(&t, "muse", req(SECRET_AUTH, "1"));
+    assert_eq!(t.deny(&h.id, "a"), DenyResult::Denied);
+    assert_eq!(
+        t.reserve("muse", req(SECRET_AUTH, "2")).unwrap_err(),
+        Code::Cooldown
+    );
+    assert_eq!(
+        t.reserve_async("muse", req(SECRET_AUTH, "2")).unwrap_err(),
+        Code::Cooldown
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_claim_commits_while_the_table_is_open() {
+    let t = table(4, 2, 0);
+    let c = t.claim_begin(|| true).expect("begin");
+    assert_eq!(t.claiming_len(), 1);
+    c.commit(|| true).expect("commit");
+    assert_eq!(t.claiming_len(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_claim_refuses_a_closed_table_and_a_changed_policy_at_begin_and_at_commit() {
+    let t = table(4, 2, 0);
+    assert_eq!(t.claim_begin(|| false).err(), Some(ClaimRefusal::Policy));
+    assert_eq!(t.claiming_len(), 0);
+    // Policy changes while the claim waits.
+    let c = t.claim_begin(|| true).unwrap();
+    assert_eq!(c.commit(|| false), Err(ClaimRefusal::Policy));
+    assert_eq!(t.claiming_len(), 0);
+    // Shutdown between begin and commit: the claim is not sent.
+    let c = t.claim_begin(|| true).unwrap();
+    t.drain_pending();
+    assert_eq!(c.commit(|| true), Err(ClaimRefusal::Closed));
+    assert_eq!(t.claiming_len(), 0);
+    assert_eq!(t.claim_begin(|| true).err(), Some(ClaimRefusal::Closed));
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropping_a_claim_releases_it() {
+    let t = table(4, 2, 0);
+    let c = t.claim_begin(|| true).unwrap();
+    drop(c);
+    assert_eq!(t.claiming_len(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn drain_waits_for_open_claims_for_at_most_the_grace() {
+    let t = table(4, 2, 0);
+    assert!(t.wait_claims(Duration::from_secs(5)).await, "none open");
+    let c = t.claim_begin(|| true).unwrap();
+    t.drain_pending();
+    // An open claim holds the wait until the grace ends.
+    let before = tokio::time::Instant::now();
+    assert!(!t.wait_claims(Duration::from_secs(5)).await);
+    assert_eq!(before.elapsed(), Duration::from_secs(5));
+    // A claim that ends during the wait ends it.
+    let t2 = Arc::clone(&t);
+    let waiter = tokio::spawn(async move { t2.wait_claims(Duration::from_secs(5)).await });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(c.commit(|| true), Err(ClaimRefusal::Closed));
+    assert!(waiter.await.unwrap());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_approved_entry_in_a_claim_is_invisible_to_the_table() {
+    let t = table(4, 2, 0);
+    let h = held(&t, "muse", req(SECRET_AUTH, "1"));
+    let id = h.id.clone();
+    let task = handler(h, Mode::Send(Confirm::Started));
+    assert_eq!(t.approve(&id, "a").await, ApproveResult::Success);
+    task.await.unwrap();
+    let c = t.claim_begin(|| true).unwrap();
+    // The approved entry is a tombstone already; the claim adds nothing visible.
+    assert_eq!(t.pending_len(), 0);
+    assert!(t.list().is_empty());
+    assert_eq!(t.approve(&id, "b").await, ApproveResult::AlreadyDecided);
+    drop(c);
+}

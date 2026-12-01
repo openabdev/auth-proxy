@@ -4,7 +4,7 @@
 use std::convert::Infallible;
 use std::io::{self, Write};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -46,6 +46,14 @@ mod leak_tests;
 // The Muse async poll mode.
 #[path = "async_tests.rs"]
 mod async_tests;
+
+// `best_effort` audit bytes of whole flows, pinned against golden files.
+#[path = "golden_flow_tests.rs"]
+mod golden_flow_tests;
+
+// `fail_closed`: the durable hold path on both admission paths.
+#[path = "durable_tests.rs"]
+mod durable_tests;
 
 // ---------------------------------------------------------------- mock upstreams
 
@@ -185,20 +193,42 @@ struct Raw {
     up: Upstream,
     accepted: Arc<AtomicUsize>,
     bytes: Arc<AtomicUsize>,
+    /// Stamps of the order test (`fail_closed`): the first accepted handshake and the first
+    /// request byte, taken from the shared counter. 0 until it happens.
+    accept_stamp: Arc<AtomicU64>,
+    byte_stamp: Arc<AtomicU64>,
 }
 
 impl Raw {
     async fn start() -> Raw {
+        Self::start_stamped(None).await
+    }
+
+    /// Like `start`, and stamp the first accept and the first request byte from `clock`.
+    async fn start_stamped(clock: Option<Arc<AtomicU64>>) -> Raw {
         let (server, ca_der) = tls_server_config(b"http/1.1");
         let acceptor = TlsAcceptor::from(Arc::new(server));
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind raw");
         let addr = listener.local_addr().expect("raw addr");
         let accepted = Arc::new(AtomicUsize::new(0));
         let bytes = Arc::new(AtomicUsize::new(0));
+        let accept_stamp = Arc::new(AtomicU64::new(0));
+        let byte_stamp = Arc::new(AtomicU64::new(0));
         let (a, b) = (Arc::clone(&accepted), Arc::clone(&bytes));
+        let (sa, sb, clk) = (Arc::clone(&accept_stamp), Arc::clone(&byte_stamp), clock);
         tokio::spawn(async move {
             while let Ok((tcp, _)) = listener.accept().await {
+                // The stamp is taken at the TCP accept, before the TLS handshake.
+                if let Some(c) = &clk {
+                    let _ = sa.compare_exchange(
+                        0,
+                        c.fetch_add(1, Ordering::SeqCst) + 1,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    );
+                }
                 let (acceptor, a, b) = (acceptor.clone(), Arc::clone(&a), Arc::clone(&b));
+                let (sb, clk) = (Arc::clone(&sb), clk.clone());
                 tokio::spawn(async move {
                     let Ok(mut tls) = acceptor.accept(tcp).await else {
                         return;
@@ -209,6 +239,14 @@ impl Raw {
                         if n == 0 {
                             break;
                         }
+                        if let Some(c) = &clk {
+                            let _ = sb.compare_exchange(
+                                0,
+                                c.fetch_add(1, Ordering::SeqCst) + 1,
+                                Ordering::SeqCst,
+                                Ordering::SeqCst,
+                            );
+                        }
                         b.fetch_add(n, Ordering::SeqCst);
                     }
                 });
@@ -218,6 +256,8 @@ impl Raw {
             up: Upstream::from_parts(addr, Arc::new(AtomicUsize::new(0)), ca_der),
             accepted,
             bytes,
+            accept_stamp,
+            byte_stamp,
         }
     }
 }
@@ -266,6 +306,8 @@ struct Opts {
     notifier: Option<Arc<MockNotifier>>,
     /// Telegram buttons mode: the view link and the buttons.
     buttons: bool,
+    /// The durable sink of `audit.mode = "fail_closed"`.
+    durable: Option<Arc<crate::durable::DurableSink>>,
 }
 
 impl Default for Opts {
@@ -285,6 +327,7 @@ impl Default for Opts {
             sink: None,
             notifier: None,
             buttons: false,
+            durable: None,
         }
     }
 }
@@ -383,6 +426,9 @@ path_patterns = ["/hold/*"]
             client,
             o.limits,
         );
+        if let Some(d) = o.durable {
+            PtApp::set_durable(&mut app, d);
+        }
         if let Some(n) = &o.notifier {
             let view = o.buttons.then_some(VIEW_BASE);
             PtApp::set_notifier(&mut app, n.clone(), NOTIFY_BASE, view);

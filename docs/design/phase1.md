@@ -672,8 +672,15 @@ Other failures:
   socket on ext4 [I].
 - **Upstream error mid-stream:** the client stream is closed without a synthetic success; the audit
   line records `upstream_reset` and the bytes sent.
-- **Audit write failure:** stdout is the sink in Phase 1, and a failed write is counted in a
-  metric and does not refuse the request. Durable, fail-closed audit belongs to RFC Q5.
+- **Audit write failure:** by default (`audit.mode = "best_effort"`) stdout is the sink, and a failed
+  write is counted in a metric and does not refuse the request. On held routes (the Muse gated
+  passthrough) a failed `held` or `forward_started` write refuses the request with 503
+  `audit_unavailable` before anything is sent; a failed `approved` write is counted only. The
+  opt-in `audit.mode = "fail_closed"` makes those held-route records durable in a file
+  (`sync_data` per record); `held`, `approved` and `forward_started` all gate the forward there. A
+  failed write refuses while the sink is unhealthy, and a full quota latches the refusal until the
+  process restarts; see `docs/design/durable-audit.md`. Gating every forwarded request is not part
+  of stage 1.
 - **Session plane errors:** as in the table under Q1. An authority whose renew fails keeps retrying
   with backoff until its lease lapses; it does not tear sessions down itself, because the proxy's
   lease is what enforces the end.

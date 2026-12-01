@@ -152,6 +152,10 @@ pub(super) async fn claim(
 
 /// Answer the approver, write the terminal record and return the refusal code for the caller to
 /// render. The entry's guard has nothing left to record afterwards.
+///
+/// Known omission: `approved` is part of the gating pair, so when the pair never becomes durable
+/// the file holds `held` and a terminal record but no record naming the approver. Writing a
+/// non-waiting `approved` here would show an authorization the forward claim did not complete.
 pub(super) fn refused(guard: &mut Guard, confirm: &SharedConfirm, r: Refusal) -> Code {
     guard.phase = Phase::Done;
     match r {

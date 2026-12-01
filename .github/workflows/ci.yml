@@ -71,7 +71,7 @@ jobs:
           if grep -q AP_TEST_UPSTREAM_CA target/release/auth-proxy; then
             echo "test hook strings found in the release auth-proxy"; exit 1
           fi
-          if grep -q -e AP_AUDIT_FAILPOINT -e d_written_not_synced -e d_durable_before_a target/release/auth-proxy; then
+          if grep -q -e AP_AUDIT_FAILPOINT -e d_written_not_synced -e d_durable_before_a -e before_d target/release/auth-proxy; then
             echo "audit failpoint strings found in the release auth-proxy"; exit 1
           fi
           if grep -q AP_TEST_EGRESS_RESOLVE target/release/ap-egress; then

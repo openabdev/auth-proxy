@@ -138,7 +138,8 @@ fn side_record(transition: &'static str) -> crate::durable::record::Record {
 const ASYNC_MODE: &str = "hold_mode = \"async\"";
 
 fn unavailable(p: &http::response::Parts, b: &Bytes) -> bool {
-    p.status == 503
+    p.headers.get("content-type").map(|v| v.as_bytes()) == Some(&b"application/json"[..])
+        && p.status == 503
         && decision(p) == "unavailable"
         && &b[..] == br#"{"ap_decision":"unavailable","code":"audit_unavailable"}"#
 }
@@ -353,6 +354,41 @@ async fn an_async_cap_refusal_is_decided_before_held_so_no_held_and_no_abandoned
     assert_eq!(d.count("held"), 1, "the refused request wrote no held");
     assert_eq!(d.count("abandoned"), 0);
     d.t.app.hold.drain_pending();
+}
+
+#[tokio::test]
+async fn an_admission_refusal_puts_its_deny_in_the_file_on_both_paths() {
+    for async_mode in [false, true] {
+        let mock = Mock::start().await;
+        let mut o = Opts::default();
+        o.limits.max_per_identity = 1;
+        let d = Dt::with("durable-admission-deny", &mock.up, async_mode, dparams(), o).await;
+        let first = d.t.spawn(d.t.post("/discord/hold/ok", r#"{"n":1}"#));
+        let _ = d.held(1).await;
+        let (p, b) =
+            d.t.send(d.t.post("/discord/hold/ok", r#"{"n":2}"#))
+                .await
+                .unwrap();
+        assert_eq!(
+            (p.status.as_u16(), code(&b)),
+            (503, "identity_cap".to_string()),
+            "async={async_mode}"
+        );
+        d.has("deny", 1).await;
+        let deny = d
+            .records()
+            .into_iter()
+            .find(|v| v["kind"] == "deny")
+            .unwrap();
+        assert_eq!(deny["code"], "identity_cap");
+        assert!(
+            d.t.lines().iter().all(|v| v["decision"] != "deny"),
+            "async={async_mode}: the refusal deny is on stdout: {}",
+            d.t.text()
+        );
+        d.t.app.hold.drain_pending();
+        let _ = first.await;
+    }
 }
 
 // ---------------------------------------------------------------- records of the held route

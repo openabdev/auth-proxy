@@ -212,8 +212,6 @@ impl Record {
             status: Option<u16>,
             duration_ms: u64,
             auth_present: bool,
-            upstream: Option<&'a str>,
-            policy_generation: Option<u64>,
             #[serde(skip_serializing_if = "std::ops::Not::not")]
             trunc: bool,
         }
@@ -232,8 +230,6 @@ impl Record {
                 status: rec.status,
                 duration_ms: rec.duration_ms,
                 auth_present: rec.auth_present,
-                upstream: rec.upstream.as_deref(),
-                policy_generation: rec.policy_generation,
                 trunc,
             },
         )
@@ -497,8 +493,6 @@ mod tests {
             "status",
             "duration_ms",
             "auth_present",
-            "upstream",
-            "policy_generation",
         ]);
         let mut names: Vec<&str> = HOLD_TRANSITIONS.to_vec();
         names.push("claim_aborted");

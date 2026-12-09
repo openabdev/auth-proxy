@@ -191,14 +191,15 @@ impl DurableSink {
         self.check(&rec)?;
         let (tx, rx) = oneshot::channel::<Ack>();
         let cancel = Arc::new(AtomicBool::new(false));
-        self.shared.enqueue_gating(vec![Job {
+        let job_id = self.shared.enqueue_gating(vec![Job {
+            id: 0,
             rec,
             class: Class::Gating,
             ack: Some(tx),
             cancel: Arc::clone(&cancel),
             enq_ms: 0,
         }])?;
-        self.await_ack(rx, cancel).await
+        self.await_ack(rx, cancel, job_id).await
     }
 
     /// Append two gating records (`approved`, then `forward_started`) as one pair: both slots are
@@ -213,8 +214,9 @@ impl DurableSink {
         self.check(&second)?;
         let (tx, rx) = oneshot::channel::<Ack>();
         let cancel = Arc::new(AtomicBool::new(false));
-        self.shared.enqueue_gating(vec![
+        let job_id = self.shared.enqueue_gating(vec![
             Job {
+                id: 0,
                 rec: first,
                 class: Class::Gating,
                 ack: None,
@@ -222,6 +224,7 @@ impl DurableSink {
                 enq_ms: 0,
             },
             Job {
+                id: 0,
                 rec: second,
                 class: Class::Gating,
                 ack: Some(tx),
@@ -229,13 +232,14 @@ impl DurableSink {
                 enq_ms: 0,
             },
         ])?;
-        self.await_ack(rx, cancel).await
+        self.await_ack(rx, cancel, job_id).await
     }
 
     async fn await_ack(
         &self,
         rx: oneshot::Receiver<Ack>,
         cancel: Arc<AtomicBool>,
+        job_id: u64,
     ) -> Result<u64, AppendError> {
         let mut guard = CancelOnDrop {
             flag: cancel,
@@ -245,6 +249,7 @@ impl DurableSink {
             Ok(Ok(ack)) => ack,
             Ok(Err(_)) => Err(AppendError::Gone),
             Err(_) => {
+                self.shared.mark_timed_out(job_id);
                 self.shared.count_timeout();
                 self.shared.set_last_error(ErrorClass::Timeout);
                 Err(AppendError::Timeout)
@@ -265,6 +270,7 @@ impl DurableSink {
             return;
         }
         self.shared.enqueue_non_waiting(Job {
+            id: 0,
             rec,
             class: Class::NonWaiting,
             ack: None,

@@ -140,6 +140,8 @@ pub(crate) enum Class {
 }
 
 pub(crate) struct Job {
+    /// Monotonic id assigned under the queue lock when enqueued.
+    pub id: u64,
     pub rec: Record,
     pub class: Class,
     pub ack: Option<oneshot::Sender<Ack>>,
@@ -152,6 +154,7 @@ pub(crate) struct Job {
 struct Queue {
     jobs: VecDeque<Job>,
     non_waiting: usize,
+    next_job_id: u64,
 }
 
 /// State shared by the requests and the writer.
@@ -179,6 +182,10 @@ pub(crate) struct Shared {
     /// 0 for an empty queue; otherwise the monotonic ms (plus one) at which the oldest queued job
     /// was queued. Kept under the queue lock, read without it.
     head_since: AtomicU64,
+    /// Highest `Job::id` whose gating requester timed out; `Stuck` while `> done_job_id`.
+    stuck_through_id: AtomicU64,
+    /// Highest `Job::id` the writer finished processing (or drained on failure).
+    done_job_id: AtomicU64,
     last_error: AtomicU8,
     pub last_durable_seq: AtomicU64,
     pub assigned_seq: AtomicU64,
@@ -216,6 +223,8 @@ impl Shared {
             closing: AtomicBool::new(false),
             busy_since: AtomicU64::new(0),
             head_since: AtomicU64::new(0),
+            stuck_through_id: AtomicU64::new(0),
+            done_job_id: AtomicU64::new(0),
             last_error: AtomicU8::new(0),
             last_durable_seq: AtomicU64::new(0),
             assigned_seq: AtomicU64::new(0),
@@ -291,13 +300,18 @@ impl Shared {
             // The `gap` is durable; gating waits for the readiness rule of 8.3.
             return Health::Recovering;
         }
+        // Read `stuck_through_id` before `done_job_id` so a late completion cannot race into
+        // appearing unfinished under SeqCst total order.
+        if self.stuck_through_id.load(Ordering::SeqCst) > self.done_job_id.load(Ordering::SeqCst) {
+            return Health::Stuck;
+        }
         // The oldest unfinished job: the one being written, else the head of the queue. A requester
         // times out `write_timeout` after it queued its job, so the age counts from the enqueue.
         let now = self.mono_ms().saturating_add(1);
         for since in [&self.busy_since, &self.head_since] {
             let since = since.load(Ordering::SeqCst);
             if since != 0
-                && Duration::from_millis(now.saturating_sub(since)) > self.params.write_timeout
+                && Duration::from_millis(now.saturating_sub(since)) >= self.params.write_timeout
             {
                 return Health::Stuck;
             }
@@ -328,6 +342,14 @@ impl Shared {
         }
     }
 
+    pub(crate) fn mark_timed_out(&self, job_id: u64) {
+        self.stuck_through_id.fetch_max(job_id, Ordering::SeqCst);
+    }
+
+    fn mark_done(&self, job_id: u64) {
+        self.done_job_id.fetch_max(job_id, Ordering::SeqCst);
+    }
+
     pub(crate) fn count_timeout(&self) {
         self.timeouts.fetch_add(1, Ordering::SeqCst);
     }
@@ -355,8 +377,8 @@ impl Shared {
     }
 
     /// Queue gating jobs, all or none. Refused at once when the sink is not `Healthy`, when it is
-    /// closing, or when fewer than `jobs.len()` slots are free (4.3).
-    pub(crate) fn enqueue_gating(&self, mut jobs: Vec<Job>) -> Result<(), AppendError> {
+    /// closing, or when fewer than `jobs.len()` slots are free (4.3). Returns the last job's id.
+    pub(crate) fn enqueue_gating(&self, mut jobs: Vec<Job>) -> Result<u64, AppendError> {
         let mut q = self.lock();
         if self.closing.load(Ordering::SeqCst) {
             self.count_refused();
@@ -372,14 +394,18 @@ impl Shared {
             return Err(AppendError::QueueFull);
         }
         let now = self.mono_ms().saturating_add(1);
+        let mut last_id = 0;
         for j in &mut jobs {
+            q.next_job_id += 1;
+            j.id = q.next_job_id;
             j.enq_ms = now;
+            last_id = j.id;
         }
         q.jobs.extend(jobs);
         self.refresh_head(&q);
         drop(q);
         self.cv.notify_all();
-        Ok(())
+        Ok(last_id)
     }
 
     /// Queue a non-waiting record. It may use at most half of the queue (4A item 2). A record that
@@ -403,6 +429,8 @@ impl Shared {
             return;
         }
         q.non_waiting += 1;
+        q.next_job_id += 1;
+        job.id = q.next_job_id;
         job.enq_ms = self.mono_ms().saturating_add(1);
         q.jobs.push_back(job);
         self.refresh_head(&q);
@@ -489,6 +517,7 @@ impl Shared {
     /// A job that will not be written: counted as a failure of its class, and a non-waiting one
     /// also as dropped. A gating requester learns through its ack.
     fn reject(&self, job: Job, why: AppendError) {
+        self.mark_done(job.id);
         self.count_failure(job.class);
         if job.class == Class::NonWaiting {
             self.dropped.fetch_add(1, Ordering::SeqCst);
@@ -535,6 +564,9 @@ impl Shared {
             self.head_since.store(0, Ordering::SeqCst);
             q.jobs.drain(..).collect()
         };
+        if let Some(last) = jobs.last() {
+            self.mark_done(last.id);
+        }
         for j in jobs {
             self.reject(j, why);
         }
@@ -618,6 +650,7 @@ fn process(shared: &Shared, st: &mut WriterState, failure: &mut Option<Failure>,
     if job.cancel.load(Ordering::SeqCst) {
         // The requester gave up before the writer took the job: no seq, nothing written (4.3).
         shared.cancelled_skipped.fetch_add(1, Ordering::SeqCst);
+        shared.mark_done(job.id);
         return;
     }
     if shared.failed.load(Ordering::SeqCst) || shared.quota.load(Ordering::SeqCst) {
@@ -649,6 +682,7 @@ fn process(shared: &Shared, st: &mut WriterState, failure: &mut Option<Failure>,
             st.used = st.used.saturating_add(line.len() as u64);
             shared.last_durable_seq.store(seq, Ordering::SeqCst);
             shared.writes_since_gap.fetch_add(1, Ordering::SeqCst);
+            shared.mark_done(job.id);
             shared.finish(job, Ok(seq));
         }
         Err((class, e)) => {

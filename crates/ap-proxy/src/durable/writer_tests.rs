@@ -969,3 +969,62 @@ async fn a_deny_flood_cannot_make_gating_records_fail_with_channel_full() {
     assert_eq!(r, Err(AppendError::Timeout));
     fs.release(Release::Ok);
 }
+
+#[tokio::test]
+async fn timed_out_job_keeps_health_stuck_regardless_of_clock_granularity_and_clears_when_done() {
+    // Even with a huge write_timeout (so mono_ms age is well below it), marking a job timed out
+    // keeps the sink Stuck until the writer finishes that job, and a late mark_timed_out after
+    // completion never re-sticks the sink.
+    let fs = MemFs::new();
+    let mut p = params();
+    p.write_timeout = Duration::from_secs(60);
+    let sink = start(&fs, p);
+    fs.script_sync([SyncAct::Block]);
+
+    let (tx, _rx) = tokio::sync::oneshot::channel();
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let id1 = sink
+        .shared
+        .enqueue_gating(vec![writer::Job {
+            id: 0,
+            rec: hold_rec("held"),
+            class: writer::Class::Gating,
+            ack: Some(tx),
+            cancel,
+            enq_ms: 0,
+        }])
+        .unwrap();
+    until("writer blocked", || fs.blocked() == 1).await;
+    assert_eq!(sink.health(), Health::Healthy);
+
+    sink.shared.mark_timed_out(id1);
+    assert_eq!(sink.health(), Health::Stuck);
+    assert_eq!(
+        sink.append_gating(hold_rec("held")).await,
+        Err(AppendError::Refused(Health::Stuck))
+    );
+
+    fs.release(Release::Ok);
+    until("healthy again", || sink.health() == Health::Healthy).await;
+
+    // A stale timeout call for an already-completed job is a no-op.
+    sink.shared.mark_timed_out(id1);
+    assert_eq!(sink.health(), Health::Healthy);
+}
+
+#[tokio::test]
+async fn short_timeout_always_reads_stuck_immediately_after_timeout() {
+    for _ in 0..15 {
+        let fs = MemFs::new();
+        let mut p = params();
+        p.write_timeout = Duration::from_millis(20);
+        let sink = start(&fs, p);
+        fs.script_sync([SyncAct::Block]);
+        assert_eq!(
+            sink.append_gating(hold_rec("held")).await,
+            Err(AppendError::Timeout)
+        );
+        assert_eq!(sink.health(), Health::Stuck);
+        fs.release(Release::Ok);
+    }
+}

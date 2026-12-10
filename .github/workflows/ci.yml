@@ -42,11 +42,17 @@ jobs:
       - name: Clippy (matrix-upstream)
         run: cargo clippy -p ap-proxy --all-targets --features matrix-upstream,stage1-probe -- -D warnings
 
+      - name: Clippy (audit-failpoints)
+        run: cargo clippy -p ap-proxy --all-targets --features audit-failpoints,matrix-upstream -- -D warnings
+
       - name: Unit and integration tests
         run: cargo test --workspace
 
       - name: Unit tests (stage1-probe)
         run: cargo test -p ap-proxy --features stage1-probe --lib
+
+      - name: Unit tests (audit-failpoints)
+        run: cargo test -p ap-proxy --features audit-failpoints --lib
 
       - name: Release build (default features; the matrix-upstream feature stays off)
         run: cargo build --release -p ap-proxy -p ap-egress -p ap-runtime-shim -p ap-netprobe
@@ -65,12 +71,22 @@ jobs:
           if grep -q AP_TEST_UPSTREAM_CA target/release/auth-proxy; then
             echo "test hook strings found in the release auth-proxy"; exit 1
           fi
+          if grep -q -e AP_AUDIT_FAILPOINT -e d_written_not_synced -e d_durable_before_a -e before_d target/release/auth-proxy; then
+            echo "audit failpoint strings found in the release auth-proxy"; exit 1
+          fi
           if grep -q AP_TEST_EGRESS_RESOLVE target/release/ap-egress; then
             echo "test hook strings found in the release ap-egress"; exit 1
           fi
           if grep -q AP_TEST_UPSTREAM_CA target/release/ap-runtime-shim; then
             echo "test hook strings found in the release ap-runtime-shim"; exit 1
           fi
+
+      - name: A release build with audit-failpoints is rejected
+        run: |
+          if cargo build --release -p ap-proxy --features audit-failpoints --target-dir target/failpoints-release >failpoints-release.log 2>&1; then
+            echo "a release build with audit-failpoints succeeded"; exit 1
+          fi
+          grep -q "audit-failpoints feature is test-only" failpoints-release.log || { cat failpoints-release.log; echo "rejected for another reason"; exit 1; }
 
       - name: ap-egress does not depend on ap-broker
         run: |
@@ -99,6 +115,10 @@ jobs:
         run: |
           set -o pipefail
           python3 tests/matrix/passthrough.py --bin target/debug --noprobe-bin target/noprobe/debug --json matrix-pt.json | tee matrix-pt.txt
+
+      - name: Durable audit SIGKILL driver (audit-failpoints build, test only)
+        if: success() || failure()
+        run: cargo test -p ap-proxy --features audit-failpoints,matrix-upstream --test audit_kill
 
       - name: Upload matrix results
         if: always()

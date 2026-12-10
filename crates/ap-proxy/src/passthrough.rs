@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use ap_broker::clock::{Clock, SystemClock};
 use ap_broker::registry::sha256_hex;
-use ap_core::audit::{path_only, AuditRec};
+use ap_core::audit::{path_only, AuditRec, HoldRec};
 use ap_core::canon;
 use ap_core::config::{Config, HoldMode, Identity};
 use ap_core::error::Code;
@@ -77,6 +77,8 @@ pub struct PtApp {
     /// Telegram buttons mode: `Some(base)` makes the notification link `{base}/view/<token>` (the
     /// no-login one-time view) and sends the approve and deny buttons. `None` is option C.
     pub(crate) view_base: Option<String>,
+    /// The durable file sink of `audit.mode = "fail_closed"`. `None` is `best_effort`.
+    pub(crate) durable: Option<Arc<crate::durable::DurableSink>>,
     /// Source of "now" for the option B pilot expiry (design 4.5). Tests replace it.
     pub(crate) clock: Arc<dyn Clock + Send + Sync>,
     #[cfg(any(test, feature = "matrix-upstream"))]
@@ -138,6 +140,41 @@ impl PtApp {
         inner.view_base = view_base.map(|v| v.trim_end_matches('/').to_string());
     }
 
+    /// Hand the app the durable sink of `fail_closed`. Called right after construction, while this
+    /// is the only handle.
+    pub(crate) fn set_durable(app: &mut Arc<PtApp>, sink: Arc<crate::durable::DurableSink>) {
+        Arc::get_mut(app)
+            .expect("the durable sink is set before the app is shared")
+            .durable = Some(sink);
+    }
+
+    /// One non-gating record of a held request. In `fail_closed` it goes to the durable file on
+    /// the non-waiting path (4.7); otherwise to the sink, exactly as before.
+    pub(crate) fn hold_record(&self, rec: &HoldRec) {
+        match &self.durable {
+            Some(d) => match crate::durable::record::Record::from_hold(rec) {
+                Ok(r) => d.append_non_waiting(r),
+                Err(_) => d.count_dropped(),
+            },
+            None => self.audit.write_hold(rec),
+        }
+    }
+
+    /// A `deny` line written from inside the hold path. In `fail_closed` it goes to the durable
+    /// file through the deny bucket (4A item 2); otherwise to the sink, exactly as before.
+    pub(crate) fn hold_deny(&self, rec: &AuditRec) {
+        match &self.durable {
+            Some(d) => match crate::durable::record::Record::from_deny(
+                rec,
+                crate::durable::record::Pipeline::Passthrough,
+            ) {
+                Ok(r) => d.append_deny(r),
+                Err(_) => d.count_dropped(),
+            },
+            None => self.audit.write_rec(rec),
+        }
+    }
+
     /// Replace the clock that the option B pilot expiry reads. Called right after construction,
     /// while this is the only handle.
     #[cfg(test)]
@@ -197,6 +234,7 @@ impl PtApp {
             notifier: None,
             approval_base: None,
             view_base: None,
+            durable: None,
             clock: Arc::new(SystemClock),
             #[cfg(any(test, feature = "matrix-upstream"))]
             pause: pause::Pause::new(),
@@ -296,6 +334,15 @@ pub(crate) fn refuse(app: &PtApp, trail: &Trail, code: Code) -> Response<Body> {
     refusal_response(code)
 }
 
+/// A refusal from inside the hold path: like [`refuse`], but the `deny` line goes to the durable
+/// file in `fail_closed` (3.3 stage 1 placement). The evidence line stays on stdout.
+pub(crate) fn refuse_held(app: &PtApp, trail: &Trail, code: Code) -> Response<Body> {
+    let (status, _, _) = render_passthrough(code);
+    app.hold_deny(&trail.rec("deny", Some(code.code_str()), status));
+    trail.write_evidence(&app.audit, status);
+    refusal_response(code)
+}
+
 /// The answer for a refusal, without any audit line.
 pub(crate) fn refusal_response(code: Code) -> Response<Body> {
     let (status, decision, body) = render_passthrough(code);
@@ -357,6 +404,18 @@ pub(crate) async fn refuse_unread(
 ) -> Response<Body> {
     drain.run(body).await;
     refuse(app, trail, code)
+}
+
+/// [`refuse_unread`] for a refusal from inside the hold path (see [`refuse_held`]).
+pub(crate) async fn refuse_unread_held(
+    app: &PtApp,
+    trail: &Trail,
+    code: Code,
+    body: Body,
+    drain: &Drain,
+) -> Response<Body> {
+    drain.run(body).await;
+    refuse_held(app, trail, code)
 }
 
 /// A failure after the first upstream request byte: one audit line, then the caller's
@@ -502,7 +561,7 @@ impl Drop for StreamAudit {
             }
             End::Held(h) => {
                 if !self.reset {
-                    self.app.audit.write_hold(&h.completed(self.status));
+                    self.app.hold_record(&h.completed(self.status));
                 }
             }
         }

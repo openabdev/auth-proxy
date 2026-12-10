@@ -59,28 +59,32 @@ pub(super) async fn run(r: Request<'_>) -> Response<Body> {
 
     // The `held` record is written first, under the table lock. A failed write refuses before any
     // entry exists; a refusal by the checks that follow leaves the record and gets its own.
-    let admission = app.hold.admit_async(
-        identity,
-        Arc::clone(&req),
-        |id, digest| {
-            let mut rec = ctx.rec(id, digest, "held", None, None, None);
-            rec.upstream = Some(req.upstream.authority());
-            rec.policy_generation = Some(req.generation);
-            app.audit.try_write_hold(&rec)
-        },
-        // A refusal after the `held` record gets its own terminal record for the same id.
-        |id, digest, code| {
-            let rec = ctx.rec(
-                id,
-                digest,
-                "abandoned",
-                None,
-                Some(code.code_str()),
-                Some(503),
-            );
-            app.audit.write_hold(&rec);
-        },
-    );
+    let admission = match app.durable.clone() {
+        // `fail_closed`: reserve (caps first), persist `held` with no lock held, commit (4.2).
+        Some(d) => durable::admit(&app, &d, &ctx, identity, &req, true).await,
+        None => app.hold.admit_async(
+            identity,
+            Arc::clone(&req),
+            |id, digest| {
+                let mut rec = ctx.rec(id, digest, "held", None, None, None);
+                rec.upstream = Some(req.upstream.authority());
+                rec.policy_generation = Some(req.generation);
+                app.audit.try_write_hold(&rec)
+            },
+            // A refusal after the `held` record gets its own terminal record for the same id.
+            |id, digest, code| {
+                let rec = ctx.rec(
+                    id,
+                    digest,
+                    "abandoned",
+                    None,
+                    Some(code.code_str()),
+                    Some(503),
+                );
+                app.audit.write_hold(&rec);
+            },
+        ),
+    };
     let held = match admission {
         Admission::Refused(code) => return refuse(&app, &trail, code),
         Admission::Held(h) => h,
@@ -95,7 +99,7 @@ pub(super) async fn run(r: Request<'_>) -> Response<Body> {
         let (id, digest) = (held.id.clone(), held.digest.clone());
         Box::new(move || {
             if started.get().is_some() {
-                app.audit.write_hold(&ctx.rec(
+                app.hold_record(&ctx.rec(
                     &id,
                     &digest,
                     "completed",
@@ -194,8 +198,7 @@ async fn drive(d: Drive) {
         guard.phase = Phase::Done;
         let code = Code::Shutdown;
         let (status, _, _) = render_passthrough(code);
-        app.audit
-            .write_rec(&trail.rec("deny", Some(code.code_str()), status));
+        app.hold_deny(&trail.rec("deny", Some(code.code_str()), status));
     };
     let decision = match decision {
         Ok(d) => d,
@@ -207,13 +210,13 @@ async fn drive(d: Drive) {
     };
     guard.record(&decision);
     match decision {
-        Decision::Approved { confirm, .. } => {
+        Decision::Approved { confirm, approver } => {
             guard.phase = Phase::Approved;
             let out = forward(
                 &app,
                 req,
                 &mut guard,
-                confirm,
+                (confirm, &approver),
                 headers,
                 bytes,
                 method,
@@ -247,7 +250,7 @@ async fn forward(
     app: &Arc<PtApp>,
     req: Arc<HeldRequest>,
     guard: &mut Guard,
-    confirm: ConfirmTx,
+    (confirm, approver): (ConfirmTx, &str),
     headers: HeaderMap,
     bytes: Bytes,
     method: http::Method,
@@ -258,6 +261,22 @@ async fn forward(
 
     #[cfg(any(test, feature = "matrix-upstream"))]
     app.pause.after_approve().await;
+
+    // `fail_closed`: claim the forward and make `approved` and `forward_started` durable before
+    // the request is handed to the HTTP client (design 3.2, 4.2). A failure ends as the poll
+    // status `send_failed` with the record `audit_unavailable`.
+    let mut claimed = false;
+    if let Some(sink) = app.durable.clone() {
+        match durable::claim(app, &sink, guard, &req, approver).await {
+            Ok(()) => claimed = true,
+            Err(why) => {
+                return match durable::refused(guard, &confirm, why) {
+                    Code::AuditUnavailable => Final::SendFailed,
+                    _ => Final::Dropped,
+                };
+            }
+        }
+    }
 
     let audit_failed = Arc::new(AtomicBool::new(false));
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -276,6 +295,7 @@ async fn forward(
         shutdown: Arc::clone(&shutdown),
         policy_changed: Arc::clone(&policy_changed),
         failed: false,
+        claimed,
     };
     let send = app
         .held_client

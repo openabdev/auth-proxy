@@ -3,10 +3,17 @@
 //! `run` starts the process: it loads and validates the config, binds the agent listener and the
 //! two Unix sockets, and serves until one of them stops. Startup failures return exit code 2.
 
+// The audit-failpoints feature adds environment-controlled SIGKILL and pause points and turns off the
+// filesystem check of the audit sink. It exists for tests and must not reach a release build, whether
+// by `--features` or `--all-features`.
+#[cfg(all(feature = "audit-failpoints", not(debug_assertions)))]
+compile_error!("the audit-failpoints feature is test-only and cannot be built without debug assertions (release profile)");
+
 pub mod admin_http;
 pub mod approval;
 pub mod async_poll;
 pub mod audit_sink;
+pub mod durable;
 pub mod evidence;
 pub mod forward;
 pub mod hold;
@@ -40,7 +47,11 @@ use netguard::NetfilterOpts;
 use pipeline::App;
 
 #[cfg(test)]
+mod audit_startup_tests;
+#[cfg(test)]
 mod canon_diff_tests;
+#[cfg(test)]
+mod golden_tests;
 #[cfg(test)]
 mod test_support;
 #[cfg(test)]
@@ -171,9 +182,26 @@ pub async fn run(opts: Options) -> i32 {
             return 2;
         }
     };
-    if cfg.is_passthrough_only() {
-        return run_passthrough(&opts, cfg, &text).await;
+    // The durable audit sink comes first: nothing listens unless its startup checks pass and its
+    // first record is durable (design 4.8). The sidecar profile starts it too and uses it for
+    // nothing else in stage 1; its records stay on stdout (design 3.3).
+    let durable = match durable::start_from_config(
+        &cfg.audit,
+        opts.netfilter.as_ref().map(|n| n.probe_uid),
+    ) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("auth-proxy: audit: {e}");
+            return 2;
+        }
+    };
+    if durable.is_some() {
+        eprintln!("auth-proxy: audit mode=fail_closed fsync=per_record sink=file ready");
     }
+    if cfg.is_passthrough_only() {
+        return run_passthrough(&opts, cfg, &text, durable).await;
+    }
+    let _durable = durable;
     let listen = cfg.listen.proxy;
     // The store is never created here. A missing file means it was lost or never provisioned,
     // and the proxy must not start over it.
@@ -290,7 +318,12 @@ async fn agent_response(app: Arc<App>, req: Request) -> Response {
 
 /// A passthrough-only deployment (the Muse gate). It needs no expiry store, broker, session
 /// socket or admin socket, so none is read or bound, and the sidecar flags are ignored.
-async fn run_passthrough(opts: &Options, cfg: ap_core::config::Config, text: &str) -> i32 {
+async fn run_passthrough(
+    opts: &Options,
+    cfg: ap_core::config::Config,
+    text: &str,
+    durable: Option<Arc<durable::DurableSink>>,
+) -> i32 {
     if opts.netfilter.is_some() {
         eprintln!(
             "auth-proxy: the netfilter self-check applies to the sidecar profile; \
@@ -357,6 +390,9 @@ a passthrough-only config has no per-UID rules"
         client,
         held_client,
     );
+    if let Some(d) = durable {
+        passthrough::PtApp::set_durable(&mut app, d);
+    }
     // Buttons mode polls Telegram for the owner's presses. The poller is built here and its task
     // starts below, once the app is shared. Config validation has already required the owner id
     // and the view base when buttons are on.
@@ -474,6 +510,12 @@ a passthrough-only config has no per-UID rules"
     // accepted meets the closed table at `claim_start`.
     let _ = shutdown.send(true);
     app.hold.drain_pending();
+    // `fail_closed`: a forward that is claiming (`approved` and `forward_started` on their way to
+    // disk) either finishes its claim or is not sent; wait for open claims for at most the grace
+    // (design 4.2).
+    if let Some(d) = &app.durable {
+        let _ = app.hold.wait_claims(d.shutdown_grace()).await;
+    }
     let wait = std::time::Duration::from_secs(pt.request_deadline_secs)
         .saturating_add(std::time::Duration::from_secs(2));
     // Detached async forwards count too: the 202 released their connection permit already.
@@ -492,5 +534,12 @@ a passthrough-only config has no per-UID rules"
     // Whatever still runs is cut; a forward past `forward_started` ends as `send_unknown`.
     app.async_tasks.cut();
     let _ = tokio::time::timeout(std::time::Duration::from_secs(1), app.async_tasks.idle()).await;
+    // Drain the durable writer, bounded by `shutdown_grace_ms`. A blocked sync cannot hold up the
+    // exit: the writer thread is never joined (design 4.3).
+    if let Some(d) = &app.durable {
+        if !d.shutdown().await {
+            eprintln!("auth-proxy: audit writer did not drain within shutdown_grace_ms");
+        }
+    }
     0
 }

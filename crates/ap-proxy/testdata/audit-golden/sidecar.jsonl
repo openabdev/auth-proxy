@@ -1,0 +1,4 @@
+{"identity":"pty-team-a","session":"s1","generation":3,"route":"kiro-krs","method":"POST","path":"/v1/messages","aws_target":"Svc.Op","decision":"allow","code":null,"status":200,"duration_ms":12}
+{"identity":"pty-team-a","session":"s1","generation":3,"route":"kiro-krs","method":"POST","path":"/v1/messages","aws_target":"Svc.Op","decision":"deny","code":"policy_denied","status":403,"duration_ms":12}
+{"identity":"pty-team-a","session":"s1","generation":3,"route":"kiro-krs","method":"POST","path":"/v1/messages","aws_target":"Svc.Op","decision":"allow","code":"upstream_reset","status":200,"duration_ms":12,"bytes_sent":8}
+{"identity":"pty-team-a","session":null,"generation":null,"route":null,"method":"POST","path":"/v1/messages","aws_target":null,"decision":"deny","code":"unauthenticated","status":401,"duration_ms":12}

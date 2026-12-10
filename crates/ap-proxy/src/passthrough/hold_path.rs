@@ -30,11 +30,13 @@ use http::{header, HeaderMap, HeaderValue};
 use tokio::sync::{oneshot, Notify};
 
 use super::{
-    audited, refusal_response, refuse, refuse_unread, ConnAbort, Drain, End, PtApp, Trail,
+    audited, refusal_response, refuse_held as refuse, refuse_unread_held as refuse_unread,
+    ConnAbort, Drain, End, PtApp, Trail,
 };
 use super::{Code, Duration, Instant, Response, StreamAudit};
 
 mod async_mode;
+mod durable;
 use crate::forward::{self, BufferError};
 use crate::hold::{Admission, CallbackAction, Confirm, ConfirmTx, Decision, HeldRequest, Upstream};
 use crate::notify::poll::callback_data;
@@ -133,7 +135,7 @@ fn announce(app: &Arc<PtApp>, ctx: &Ctx, held: &crate::hold::Held) {
         )
         .await;
         if !matches!(sent, Ok(Ok(()))) {
-            app.audit.write_hold(&ctx.rec(
+            app.hold_record(&ctx.rec(
                 &id,
                 &digest,
                 "notify_failed",
@@ -241,7 +243,7 @@ impl Guard {
         code: Option<&str>,
         status: Option<u16>,
     ) {
-        self.app.audit.write_hold(&self.ctx.rec(
+        self.app.hold_record(&self.ctx.rec(
             &self.id,
             &self.digest,
             transition,
@@ -255,7 +257,11 @@ impl Guard {
     fn record(&self, d: &Decision) {
         match d {
             Decision::Approved { approver, .. } => {
-                self.write("approved", Some(approver), None, None);
+                // In `fail_closed` `approved` is a gating record: it is durable with
+                // `forward_started` as one pair (design 3.2), written by the forward claim.
+                if self.app.durable.is_none() {
+                    self.write("approved", Some(approver), None, None);
+                }
             }
             Decision::Denied { approver } => {
                 self.write("denied", Some(approver), Some("human_denied"), Some(423));
@@ -319,6 +325,9 @@ struct HeldBody {
     shutdown: Arc<AtomicBool>,
     policy_changed: Arc<AtomicBool>,
     failed: bool,
+    /// `fail_closed`: `approved` and `forward_started` are already durable and the claim is
+    /// closed, so the first poll writes nothing and claims nothing (design 3.2).
+    claimed: bool,
 }
 
 /// Why the start claim refused.
@@ -336,7 +345,16 @@ impl Stream for HeldBody {
         if this.failed {
             return Poll::Ready(None);
         }
-        if this.first {
+        if this.first && this.claimed {
+            // The records were made durable before the request was handed to the client. This
+            // poll only marks milestone 1: the connection exists, no request byte has left.
+            this.first = false;
+            this.started.set();
+            #[cfg(any(test, feature = "matrix-upstream"))]
+            this.app.pause.between_milestones();
+            // Test-only kill point: the request is being sent, no outcome exists yet.
+            crate::durable::failpoints::hit(crate::durable::failpoints::AFTER_A_BEFORE_O);
+        } else if this.first {
             this.first = false;
             // Shutdown (design 3.7): only a request that claims its start before the drain runs
             // on, and the claim includes the `forward_started` write. Milestone 1: the connection
@@ -539,12 +557,16 @@ pub(super) async fn run(r: Request<'_>) -> Result<Response<Body>, ConnAbort> {
     }
 
     // 6. Admission. The `held` record is written under the table lock, before anything changes.
-    let admission = app.hold.admit(identity, Arc::clone(&req), |id, digest| {
-        let mut rec = ctx.rec(id, digest, "held", None, None, None);
-        rec.upstream = Some(req.upstream.authority());
-        rec.policy_generation = Some(req.generation);
-        app.audit.try_write_hold(&rec)
-    });
+    let admission = match app.durable.clone() {
+        // `fail_closed`: reserve, persist `held` with no lock held, commit (design 4.2).
+        Some(d) => durable::admit(&app, &d, &ctx, identity, &req, false).await,
+        None => app.hold.admit(identity, Arc::clone(&req), |id, digest| {
+            let mut rec = ctx.rec(id, digest, "held", None, None, None);
+            rec.upstream = Some(req.upstream.authority());
+            rec.policy_generation = Some(req.generation);
+            app.audit.try_write_hold(&rec)
+        }),
+    };
     let held = match admission {
         Admission::Refused(code) => return Ok(refuse(&app, &trail, code)),
         Admission::Held(h) => h,
@@ -606,7 +628,7 @@ pub(super) async fn run(r: Request<'_>) -> Result<Response<Body>, ConnAbort> {
     };
     guard.record(&decision);
     match decision {
-        Decision::Approved { confirm, .. } => {
+        Decision::Approved { confirm, approver } => {
             guard.phase = Phase::Approved;
             forward_approved(Forward {
                 app,
@@ -614,6 +636,7 @@ pub(super) async fn run(r: Request<'_>) -> Result<Response<Body>, ConnAbort> {
                 trail,
                 guard,
                 confirm,
+                approver,
                 headers,
                 bytes,
                 method: parts.method,
@@ -653,6 +676,7 @@ struct Forward<'a> {
     trail: Trail,
     guard: Guard,
     confirm: ConfirmTx,
+    approver: String,
     headers: HeaderMap,
     bytes: Bytes,
     method: http::Method,
@@ -672,6 +696,7 @@ async fn forward_approved(f: Forward<'_>) -> Result<Response<Body>, ConnAbort> {
         trail,
         mut guard,
         confirm,
+        approver,
         headers,
         bytes,
         method,
@@ -682,6 +707,22 @@ async fn forward_approved(f: Forward<'_>) -> Result<Response<Body>, ConnAbort> {
 
     #[cfg(any(test, feature = "matrix-upstream"))]
     app.pause.after_approve().await;
+
+    // `fail_closed`: claim the forward and make `approved` and `forward_started` durable before
+    // the request is handed to the HTTP client (design 3.2, 4.2).
+    let mut claimed = false;
+    if let Some(sink) = app.durable.clone() {
+        match durable::claim(&app, &sink, &guard, &req, &approver).await {
+            Ok(()) => claimed = true,
+            Err(why) => {
+                let code = durable::refused(&mut guard, &confirm, why);
+                return Ok(match code {
+                    Code::Shutdown => refuse(&app, &trail, code),
+                    _ => finish(&app, &trail, code),
+                });
+            }
+        }
+    }
 
     let audit_failed = Arc::new(AtomicBool::new(false));
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -700,6 +741,7 @@ async fn forward_approved(f: Forward<'_>) -> Result<Response<Body>, ConnAbort> {
         shutdown: Arc::clone(&shutdown),
         policy_changed: Arc::clone(&policy_changed),
         failed: false,
+        claimed,
     };
     let send = app
         .held_client

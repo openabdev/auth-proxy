@@ -75,6 +75,10 @@ pub struct Config {
     /// Notifier (design 3.4 step 5). Absent means holds are not announced and simply expire.
     #[serde(default)]
     pub notify: Option<Notify>,
+    /// Audit mode and sink (`docs/design/durable-audit.md` 3.1). Absent means `best_effort` on
+    /// stdout, exactly as before the table existed.
+    #[serde(default)]
+    pub audit: Audit,
 }
 
 /// How a route treats the request credential.
@@ -270,6 +274,127 @@ fn default_upstream_idle_secs() -> u64 {
 #[serde(deny_unknown_fields, default)]
 pub struct Probe {
     pub enabled: bool,
+}
+
+/// How audit write failures are treated (design 3.1).
+#[derive(Debug, Deserialize, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditMode {
+    /// Today's behaviour: a failed write is counted and a held route refuses on a failed write.
+    #[default]
+    BestEffort,
+    /// Held-route records go to a durable file, and a held write is refused unless its gating
+    /// records were reported durable.
+    FailClosed,
+}
+
+/// Where audit lines go.
+#[derive(Debug, Deserialize, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditSinkKind {
+    #[default]
+    Stdout,
+    File,
+}
+
+/// When the file sink flushes to stable storage. Only `per_record` is valid in `fail_closed`.
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditFsync {
+    PerRecord,
+    /// Parsed so that the refusal names it; `fail_closed` rejects it.
+    None,
+}
+
+/// The `[audit]` table (design 3.1). Every key but `mode` and `sink` applies to `fail_closed`
+/// only. Later stages add `group_commit_max_ms`, `max_segment_bytes` and `heartbeat_secs`; they are
+/// unknown keys here.
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
+pub struct Audit {
+    pub mode: AuditMode,
+    pub sink: AuditSinkKind,
+    /// Absolute directory that holds the segments. Required for `sink = "file"`.
+    pub dir: Option<String>,
+    pub fsync: Option<AuditFsync>,
+    pub write_timeout_ms: u64,
+    pub retry_ms: u64,
+    pub channel_capacity: usize,
+    pub max_record_bytes: usize,
+    pub max_total_bytes: u64,
+    pub shutdown_grace_ms: u64,
+}
+
+impl Default for Audit {
+    fn default() -> Self {
+        Audit {
+            mode: AuditMode::BestEffort,
+            sink: AuditSinkKind::Stdout,
+            dir: None,
+            fsync: None,
+            write_timeout_ms: 2000,
+            retry_ms: 250,
+            channel_capacity: 1024,
+            max_record_bytes: 4096,
+            max_total_bytes: 1_073_741_824,
+            shutdown_grace_ms: 5000,
+        }
+    }
+}
+
+fn validate_audit(a: &Audit) -> Result<(), ConfigError> {
+    match a.mode {
+        AuditMode::BestEffort => {
+            if a.sink != AuditSinkKind::Stdout || a.dir.is_some() || a.fsync.is_some() {
+                return Err(invalid(
+                    "audit: sink, dir and fsync apply to mode = \"fail_closed\" only; \
+best_effort writes to stdout",
+                ));
+            }
+            return Ok(());
+        }
+        AuditMode::FailClosed => {}
+    }
+    if a.sink != AuditSinkKind::File {
+        return Err(invalid(
+            "audit: mode = \"fail_closed\" needs sink = \"file\"; stdout is never a fail-closed sink",
+        ));
+    }
+    let Some(dir) = a.dir.as_deref() else {
+        return Err(invalid("audit: sink = \"file\" needs dir"));
+    };
+    if !dir.starts_with('/') || dir.contains('\0') || dir.len() > 1024 {
+        return Err(invalid(
+            "audit: dir must be an absolute path of at most 1024 bytes without NUL",
+        ));
+    }
+    if dir.split('/').any(|c| c == "." || c == "..") {
+        return Err(invalid("audit: dir must not contain a . or .. component"));
+    }
+    if dir.trim_matches('/').is_empty() {
+        return Err(invalid("audit: dir must not be the root directory"));
+    }
+    if a.fsync != Some(AuditFsync::PerRecord) {
+        return Err(invalid(
+            "audit: mode = \"fail_closed\" needs fsync = \"per_record\"",
+        ));
+    }
+    for (name, zero) in [
+        ("write_timeout_ms", a.write_timeout_ms == 0),
+        ("retry_ms", a.retry_ms == 0),
+        ("channel_capacity", a.channel_capacity == 0),
+        ("max_record_bytes", a.max_record_bytes == 0),
+        ("max_total_bytes", a.max_total_bytes == 0),
+    ] {
+        if zero {
+            return Err(invalid(format!("audit.{name} must be at least 1")));
+        }
+    }
+    // The channel holds two slots per forward; a capacity of 1 could never admit one.
+    if a.channel_capacity < 2 {
+        return Err(invalid("audit.channel_capacity must be at least 2"));
+    }
+    Ok(())
 }
 
 /// The single loopback listener of the credential proxy.
@@ -832,6 +957,7 @@ impl Config {
         if self.limits.max_body_bytes == 0 {
             return Err(invalid("limits.max_body_bytes must be at least 1"));
         }
+        validate_audit(&self.audit)?;
 
         if self.identities.is_empty() {
             return Err(invalid("at least one [[identity]] is required"));
@@ -1366,6 +1492,128 @@ allow = ["github.com:443"]
         assert_eq!(cfg.sessions.authority_lease_secs, 90);
         assert_eq!(cfg.sessions.max_sessions, 64);
         assert_eq!(cfg.limits.max_body_bytes, 33_554_432);
+    }
+
+    // ---- [audit] (design 3.1, 4.8 config part)
+
+    fn fc(extra: &str) -> String {
+        format!(
+            "{}\n[audit]\nmode = \"fail_closed\"\nsink = \"file\"\ndir = \"/var/lib/auth-proxy/audit\"\nfsync = \"per_record\"\n{extra}",
+            base()
+        )
+    }
+
+    #[test]
+    fn no_audit_table_is_best_effort_on_stdout() {
+        let cfg = load(&base()).unwrap();
+        assert_eq!(cfg.audit, Audit::default());
+        assert_eq!(cfg.audit.mode, AuditMode::BestEffort);
+        assert_eq!(cfg.audit.sink, AuditSinkKind::Stdout);
+        assert_eq!(cfg.audit.write_timeout_ms, 2000);
+        assert_eq!(cfg.audit.retry_ms, 250);
+        assert_eq!(cfg.audit.channel_capacity, 1024);
+        assert_eq!(cfg.audit.max_record_bytes, 4096);
+        assert_eq!(cfg.audit.max_total_bytes, 1_073_741_824);
+        assert_eq!(cfg.audit.shutdown_grace_ms, 5000);
+    }
+
+    #[test]
+    fn explicit_best_effort_table_loads() {
+        let cfg = load(&format!("{}\n[audit]\nmode = \"best_effort\"\n", base())).unwrap();
+        assert_eq!(cfg.audit.mode, AuditMode::BestEffort);
+    }
+
+    #[test]
+    fn fail_closed_with_the_defaults_loads() {
+        let cfg = load(&fc("")).unwrap();
+        assert_eq!(cfg.audit.mode, AuditMode::FailClosed);
+        assert_eq!(cfg.audit.sink, AuditSinkKind::File);
+        assert_eq!(cfg.audit.dir.as_deref(), Some("/var/lib/auth-proxy/audit"));
+        assert_eq!(cfg.audit.fsync, Some(AuditFsync::PerRecord));
+        assert_eq!(cfg.audit.max_total_bytes, 1_073_741_824);
+    }
+
+    #[test]
+    fn fail_closed_keys_can_be_overridden() {
+        let cfg = load(&fc(
+            "write_timeout_ms = 10\nretry_ms = 5\nchannel_capacity = 8\nmax_record_bytes = 512\nmax_total_bytes = 99\nshutdown_grace_ms = 0\n",
+        ))
+        .unwrap();
+        assert_eq!(cfg.audit.write_timeout_ms, 10);
+        assert_eq!(cfg.audit.retry_ms, 5);
+        assert_eq!(cfg.audit.channel_capacity, 8);
+        assert_eq!(cfg.audit.max_record_bytes, 512);
+        assert_eq!(cfg.audit.max_total_bytes, 99);
+        assert_eq!(cfg.audit.shutdown_grace_ms, 0);
+    }
+
+    #[test]
+    fn fail_closed_needs_a_file_sink_and_an_absolute_dir() {
+        let b = base();
+        let head = format!("{b}\n[audit]\nmode = \"fail_closed\"\nfsync = \"per_record\"\n");
+        expect_invalid(&head, "needs sink");
+        expect_invalid(&format!("{head}sink = \"stdout\"\n"), "needs sink");
+        expect_invalid(&format!("{head}sink = \"file\"\n"), "needs dir");
+        for dir in ["relative/dir", "", "/", "//", "/a/../b", "/a/./b"] {
+            expect_invalid(
+                &format!("{head}sink = \"file\"\ndir = \"{dir}\"\n"),
+                "audit: dir",
+            );
+        }
+    }
+
+    #[test]
+    fn fail_closed_needs_fsync_per_record() {
+        let b = base();
+        let head = format!("{b}\n[audit]\nmode = \"fail_closed\"\nsink = \"file\"\ndir = \"/a\"\n");
+        expect_invalid(&head, "fsync");
+        expect_invalid(&format!("{head}fsync = \"none\"\n"), "fsync");
+        // An unknown value, and the later-stage value, do not parse at all.
+        expect_parse_error(&format!("{head}fsync = \"group_commit\"\n"));
+        expect_parse_error(&format!("{head}fsync = \"sometimes\"\n"));
+    }
+
+    #[test]
+    fn fail_closed_rejects_zero_bounds() {
+        for key in [
+            "write_timeout_ms",
+            "retry_ms",
+            "channel_capacity",
+            "max_record_bytes",
+            "max_total_bytes",
+        ] {
+            expect_invalid(&fc(&format!("{key} = 0\n")), key);
+        }
+        expect_invalid(&fc("channel_capacity = 1\n"), "channel_capacity");
+    }
+
+    #[test]
+    fn later_stage_and_unknown_keys_are_rejected() {
+        for key in [
+            "group_commit_max_ms = 5",
+            "max_segment_bytes = 1048576",
+            "heartbeat_secs = 30",
+            "bogus = 1",
+        ] {
+            expect_parse_error(&fc(&format!("{key}\n")));
+        }
+        expect_parse_error(&fc("mode = \"fail_closed\"\n"));
+        expect_parse_error(&format!("{}\n[audit]\nmode = \"sometimes\"\n", base()));
+        expect_parse_error(&format!("{}\n[audit]\nsink = \"journald\"\n", base()));
+    }
+
+    #[test]
+    fn best_effort_takes_no_file_sink() {
+        let b = base();
+        expect_invalid(
+            &format!("{b}\n[audit]\nsink = \"file\"\ndir = \"/a\"\n"),
+            "best_effort",
+        );
+        expect_invalid(&format!("{b}\n[audit]\ndir = \"/a\"\n"), "best_effort");
+        expect_invalid(
+            &format!("{b}\n[audit]\nfsync = \"per_record\"\n"),
+            "best_effort",
+        );
     }
 
     #[test]

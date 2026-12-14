@@ -16,6 +16,11 @@ const TOKEN: &str = "123456:SYNTHETIC_TOKEN_0007";
 const CHAT: &str = "-100777000111";
 const URL: &str = "https://approve.example.test/pending/abc123";
 const REQ_ID: &str = "abc123";
+const SUMMARY: RequestSummary<'static> = RequestSummary {
+    method: "POST",
+    host: "discord.com",
+    path: "/api/v10/channels/123456/messages",
+};
 
 /// What the server saw: the head (request line and headers) and the body.
 #[derive(Clone, Debug, Default)]
@@ -92,7 +97,7 @@ fn notifier(api: &str) -> TelegramNotifier {
 async fn sends_one_send_message_with_only_the_fixed_text_id_and_link() {
     let (base, seen, hits) = server(Some(ok())).await;
     notifier(&base)
-        .notify(REQ_ID, TEXT, URL, None)
+        .notify(REQ_ID, TEXT, SUMMARY, URL, None)
         .await
         .unwrap();
     assert_eq!(
@@ -124,7 +129,12 @@ async fn sends_one_send_message_with_only_the_fixed_text_id_and_link() {
         .collect();
     assert_eq!(keys.len(), 3, "{keys:?}");
     assert_eq!(json["chat_id"], CHAT);
-    assert_eq!(json["text"], format!("{TEXT}\nRequest: {REQ_ID}\n{URL}"));
+    assert_eq!(
+        json["text"],
+        format!(
+            "{TEXT}\nPOST discord.com /api/v10/channels/123456/messages\nRequest: {REQ_ID}\n{URL}"
+        )
+    );
     assert_eq!(json["link_preview_options"]["is_disabled"], true);
 }
 
@@ -143,7 +153,7 @@ async fn buttons_message_has_only_fixed_text_id_link_and_buttons() {
         deny: format!("d{HOLD_ID}{NONCE}"),
     };
     notifier(&base)
-        .notify(HOLD_ID, TEXT, VIEW_URL, Some(&buttons))
+        .notify(HOLD_ID, TEXT, SUMMARY, VIEW_URL, Some(&buttons))
         .await
         .unwrap();
     let s = seen.lock().unwrap()[0].clone();
@@ -161,7 +171,7 @@ async fn buttons_message_has_only_fixed_text_id_link_and_buttons() {
     );
     assert_eq!(
         json["text"],
-        format!("{TEXT}\nRequest: {HOLD_ID}\n{VIEW_URL}")
+        format!("{TEXT}\nPOST discord.com /api/v10/channels/123456/messages\nRequest: {HOLD_ID}\n{VIEW_URL}")
     );
     let row = &json["reply_markup"]["inline_keyboard"][0];
     assert_eq!(row[0]["text"], "Deny");
@@ -188,7 +198,7 @@ async fn a_non_success_status_is_a_failure_with_one_attempt() {
     ))
     .await;
     assert_eq!(
-        notifier(&base).notify("a", TEXT, URL, None).await,
+        notifier(&base).notify("a", TEXT, SUMMARY, URL, None).await,
         Err(NotifyError)
     );
     assert_eq!(
@@ -204,7 +214,7 @@ async fn a_transport_failure_is_retried_once() {
     // delivered, so the retry can duplicate it. That is accepted: a missed hold is worse.
     let (base, _, hits) = server(Some(String::new())).await;
     assert_eq!(
-        notifier(&base).notify("a", TEXT, URL, None).await,
+        notifier(&base).notify("a", TEXT, SUMMARY, URL, None).await,
         Err(NotifyError)
     );
     assert_eq!(hits.load(Ordering::SeqCst), 2);
@@ -218,7 +228,7 @@ async fn a_redirect_is_not_followed() {
     )))
     .await;
     assert_eq!(
-        notifier(&base).notify("a", TEXT, URL, None).await,
+        notifier(&base).notify("a", TEXT, SUMMARY, URL, None).await,
         Err(NotifyError)
     );
     assert_eq!(hits.load(Ordering::SeqCst), 1);
@@ -230,7 +240,10 @@ async fn a_silent_server_times_out_within_the_bound() {
     let (base, _, hits) = server(None).await;
     let n = TelegramNotifier::with_api(&base, TOKEN, CHAT, Duration::from_millis(300)).unwrap();
     let start = Instant::now();
-    assert_eq!(n.notify("a", TEXT, URL, None).await, Err(NotifyError));
+    assert_eq!(
+        n.notify("a", TEXT, SUMMARY, URL, None).await,
+        Err(NotifyError)
+    );
     assert!(start.elapsed() < Duration::from_secs(3));
     assert_eq!(
         hits.load(Ordering::SeqCst),
@@ -246,7 +259,10 @@ async fn a_dead_server_is_a_bounded_failure() {
     drop(l);
     let n = TelegramNotifier::with_api(&base, TOKEN, CHAT, Duration::from_millis(300)).unwrap();
     let start = Instant::now();
-    assert_eq!(n.notify("a", TEXT, URL, None).await, Err(NotifyError));
+    assert_eq!(
+        n.notify("a", TEXT, SUMMARY, URL, None).await,
+        Err(NotifyError)
+    );
     // One retry on a refused connect, each attempt bounded by the timeout.
     assert!(start.elapsed() < Duration::from_secs(3));
 }
@@ -430,7 +446,7 @@ async fn isolated_notifier_ignores_proxy_variables() {
         Duration::from_secs(2),
     )
     .unwrap();
-    let r = n.notify("id", TEXT, URL, None).await;
+    let r = n.notify("id", TEXT, SUMMARY, URL, None).await;
     assert!(r.is_err(), "the name does not resolve, so the send fails");
     assert_eq!(hits.load(Ordering::SeqCst), before, "the proxy was dialled");
     let all = format!("{:?}", seen.lock().unwrap());
@@ -453,4 +469,30 @@ async fn isolated_upstream_clients_ignore_proxy_variables() {
         assert!(r.is_err());
     }
     assert_eq!(hits.load(Ordering::SeqCst), 0, "the proxy was dialled");
+}
+
+#[tokio::test]
+async fn notification_text_strips_query_and_fragment_from_path() {
+    let (base, seen, _) = server(Some(ok())).await;
+    let dirty = RequestSummary {
+        method: "POST",
+        host: "discord.com",
+        path: "/api/v10/channels/123456/messages?token=SECRET_QUERY#SECRET_FRAG",
+    };
+    notifier(&base)
+        .notify(REQ_ID, TEXT, dirty, URL, None)
+        .await
+        .unwrap();
+    let s = seen.lock().unwrap()[0].clone();
+    let json: serde_json::Value = serde_json::from_str(&s.body).unwrap();
+    let text = json["text"].as_str().unwrap();
+    assert_eq!(
+        text,
+        format!(
+            "{TEXT}\nPOST discord.com /api/v10/channels/123456/messages\nRequest: {REQ_ID}\n{URL}"
+        )
+    );
+    for forbidden in ["SECRET_QUERY", "SECRET_FRAG", "?", "#"] {
+        assert!(!text.contains(forbidden), "text leaked {forbidden}");
+    }
 }

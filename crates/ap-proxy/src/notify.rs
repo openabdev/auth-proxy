@@ -2,9 +2,10 @@
 //!
 //! The gate stores an optional [`Notifier`] and calls it for a new distinct entry, never for a
 //! supersede. The Telegram implementation sends one `sendMessage` per call. Its text is the fixed
-//! sentence, the request id and the approval link, and nothing else. The Bot API takes the token in
-//! the URL path, so the token file is read under the rules for every secret file here, and no error
-//! or Debug output of this module contains the URL, the token or the chat id.
+//! sentence, the request shape (`method host path`, with no query, body, or headers), the request
+//! id and the approval link, and nothing else. The Bot API takes the token in the URL path, so the
+//! token file is read under the rules for every secret file here, and no error or Debug output of
+//! this module contains the URL, the token or the chat id.
 
 use std::fmt;
 use std::future::Future;
@@ -52,14 +53,25 @@ impl fmt::Debug for Buttons {
     }
 }
 
+/// Non-secret summary of a held request shown in the notification: method, upstream host, and
+/// path (never query string, body, or header values).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestSummary<'a> {
+    pub method: &'a str,
+    pub host: &'a str,
+    pub path: &'a str,
+}
+
 /// Sends one notification about a new held request.
 pub trait Notifier: Send + Sync {
     /// One delivery, with at most one bounded retry inside the implementation. `text` is [`TEXT`];
-    /// `approval_url` is the link the owner opens; `buttons` adds the inline keyboard.
+    /// `summary` is the request's method, host and path; `approval_url` is the link the owner
+    /// opens; `buttons` adds the inline keyboard.
     fn notify(
         &self,
         request_id: &str,
         text: &str,
+        summary: RequestSummary<'_>,
         approval_url: &str,
         buttons: Option<&Buttons>,
     ) -> Pin<Box<dyn Future<Output = Result<(), NotifyError>> + Send + '_>>;
@@ -215,12 +227,15 @@ impl Notifier for TelegramNotifier {
         &self,
         request_id: &str,
         text: &str,
+        summary: RequestSummary<'_>,
         approval_url: &str,
         buttons: Option<&Buttons>,
     ) -> Pin<Box<dyn Future<Output = Result<(), NotifyError>> + Send + '_>> {
+        let path = summary.path.split(['?', '#']).next().unwrap_or("");
+        let action = format!("{} {} {path}", summary.method, summary.host);
         let mut body = serde_json::json!({
             "chat_id": self.chat_id,
-            "text": format!("{text}\nRequest: {request_id}\n{approval_url}"),
+            "text": format!("{text}\n{action}\nRequest: {request_id}\n{approval_url}"),
             "link_preview_options": { "is_disabled": true },
         });
         if let Some(b) = buttons {
@@ -249,6 +264,8 @@ impl Notifier for TelegramNotifier {
 #[cfg(test)]
 pub(crate) struct MockNotifier {
     pub calls: std::sync::Mutex<Vec<(String, String, String)>>,
+    /// `(method, host, path)` summary of each call, in call order.
+    pub summaries: std::sync::Mutex<Vec<(String, String, String)>>,
     /// Whether each call carried buttons, in call order.
     pub with_buttons: std::sync::Mutex<Vec<bool>>,
     pub fail: std::sync::atomic::AtomicBool,
@@ -259,6 +276,7 @@ impl MockNotifier {
     pub fn new(fail: bool) -> std::sync::Arc<MockNotifier> {
         std::sync::Arc::new(MockNotifier {
             calls: std::sync::Mutex::default(),
+            summaries: std::sync::Mutex::default(),
             with_buttons: std::sync::Mutex::default(),
             fail: std::sync::atomic::AtomicBool::new(fail),
         })
@@ -266,6 +284,10 @@ impl MockNotifier {
 
     pub fn calls(&self) -> Vec<(String, String, String)> {
         self.calls.lock().unwrap().clone()
+    }
+
+    pub fn summaries(&self) -> Vec<(String, String, String)> {
+        self.summaries.lock().unwrap().clone()
     }
 }
 
@@ -275,6 +297,7 @@ impl Notifier for MockNotifier {
         &self,
         request_id: &str,
         text: &str,
+        summary: RequestSummary<'_>,
         approval_url: &str,
         buttons: Option<&Buttons>,
     ) -> Pin<Box<dyn Future<Output = Result<(), NotifyError>> + Send + '_>> {
@@ -282,6 +305,11 @@ impl Notifier for MockNotifier {
             request_id.to_string(),
             text.to_string(),
             approval_url.to_string(),
+        ));
+        self.summaries.lock().unwrap().push((
+            summary.method.to_string(),
+            summary.host.to_string(),
+            summary.path.to_string(),
         ));
         self.with_buttons.lock().unwrap().push(buttons.is_some());
         let fail = self.fail.load(std::sync::atomic::Ordering::SeqCst);

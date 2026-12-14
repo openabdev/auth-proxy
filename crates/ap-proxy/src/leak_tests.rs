@@ -80,7 +80,7 @@ impl Leak {
         if let Some(n) = n {
             self.add(
                 &format!("{name}: notify"),
-                format!("{:?}", n.calls()),
+                format!("{:?} {:?}", n.calls(), n.summaries()),
                 false,
             );
         }

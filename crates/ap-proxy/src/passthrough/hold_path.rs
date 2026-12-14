@@ -106,17 +106,22 @@ impl Ctx {
 const NOTIFY_CAP: Duration = Duration::from_secs(15);
 
 /// Fire-and-forget notification for a new entry: one delivery, with at most one retry inside the
-/// notifier after any transport error. The text is the fixed sentence. Option C links to the
-/// entry's page. Buttons mode links to the no-login one-time view and adds the approve and deny
-/// buttons, whose callback data carries the entry id and the hold's nonce. Nothing here waits for
-/// the result.
-fn announce(app: &Arc<PtApp>, ctx: &Ctx, held: &crate::hold::Held) {
+/// notifier after any transport error. The text is the fixed sentence plus `method host path`.
+/// Option C links to the entry's page. Buttons mode links to the no-login one-time view and adds
+/// the approve and deny buttons, whose callback data carries the entry id and the hold's nonce.
+/// Nothing here waits for the result.
+fn announce(app: &Arc<PtApp>, ctx: &Ctx, host: &str, held: &crate::hold::Held) {
     let (Some(notifier), Some(base)) = (app.notifier.clone(), app.approval_base.clone()) else {
         return;
     };
     let view_base = app.view_base.clone();
     let app = Arc::clone(app);
-    let (ctx, id, digest) = (ctx.clone(), held.id.clone(), held.digest.clone());
+    let (ctx, host, id, digest) = (
+        ctx.clone(),
+        host.to_string(),
+        held.id.clone(),
+        held.digest.clone(),
+    );
     let (nonce, token) = (held.nonce.clone(), held.view_token.clone());
     tokio::spawn(async move {
         let (url, buttons) = match &view_base {
@@ -129,9 +134,14 @@ fn announce(app: &Arc<PtApp>, ctx: &Ctx, held: &crate::hold::Held) {
             ),
             None => (format!("{base}/pending/{id}"), None),
         };
+        let summary = crate::notify::RequestSummary {
+            method: &ctx.method,
+            host: &host,
+            path: &ctx.path,
+        };
         let sent = tokio::time::timeout(
             NOTIFY_CAP,
-            notifier.notify(&id, crate::notify::TEXT, &url, buttons.as_ref()),
+            notifier.notify(&id, crate::notify::TEXT, summary, &url, buttons.as_ref()),
         )
         .await;
         if !matches!(sent, Ok(Ok(()))) {
@@ -576,7 +586,7 @@ pub(super) async fn run(r: Request<'_>) -> Result<Response<Body>, ConnAbort> {
     // anything. The entry's state does not depend on the outcome, so a failure only leaves a
     // `notify_failed` line.
     if held.superseded.is_none() || app.view_base.is_some() {
-        announce(&app, &ctx, &held);
+        announce(&app, &ctx, &req.upstream.host, &held);
     }
     let mut guard = Guard {
         app: Arc::clone(&app),

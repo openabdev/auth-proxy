@@ -2366,8 +2366,24 @@ async fn notify_once_per_distinct_entry_with_only_id_text_and_link() {
         calls[1].2,
         format!("https://approve.example.test/pending/{id_other}")
     );
-    for (id, text, url) in &calls {
-        let all = format!("{id}{text}{url}");
+    let summaries = n.summaries();
+    assert_eq!(
+        summaries,
+        vec![
+            (
+                "POST".to_string(),
+                "runtime.kiro.test.example".to_string(),
+                "/hold/ok".to_string(),
+            ),
+            (
+                "POST".to_string(),
+                "runtime.kiro.test.example".to_string(),
+                "/hold/other".to_string(),
+            ),
+        ]
+    );
+    for ((id, text, url), (method, host, req_path)) in calls.iter().zip(summaries.iter()) {
+        let all = format!("{id}{text}{url}{method}{host}{req_path}");
         for needle in [
             "SENTINEL",
             PATH_TOKEN,

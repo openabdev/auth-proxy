@@ -92,21 +92,25 @@ pub fn outbound_headers(
     }
     let name =
         HeaderName::from_bytes(route.credential_header.as_bytes()).map_err(|_| HeaderBuildError)?;
-    h.insert(name, credential_value(secret.expose())?);
+    h.insert(
+        name,
+        credential_value(&route.credential_scheme, secret.expose())?,
+    );
     Ok(h)
 }
 
-fn credential_value(secret: &[u8]) -> Result<HeaderValue, HeaderBuildError> {
+fn credential_value(scheme: &str, secret: &[u8]) -> Result<HeaderValue, HeaderBuildError> {
     let end = secret
         .iter()
         .rposition(|b| !b.is_ascii_whitespace())
         .map_or(0, |i| i + 1);
     let token = &secret[..end];
-    if token.is_empty() {
+    if token.is_empty() || scheme.is_empty() {
         return Err(HeaderBuildError);
     }
-    let mut value = Vec::with_capacity(token.len() + 7);
-    value.extend_from_slice(b"Bearer ");
+    let mut value = Vec::with_capacity(scheme.len() + 1 + token.len());
+    value.extend_from_slice(scheme.as_bytes());
+    value.push(b' ');
     value.extend_from_slice(token);
     let mut hv = HeaderValue::from_bytes(&value).map_err(|_| HeaderBuildError)?;
     hv.set_sensitive(true);
@@ -539,5 +543,16 @@ paths = ["/"]
         mut rx: tokio::sync::mpsc::Receiver<Result<Bytes, io::Error>>,
     ) -> impl futures_util::Stream<Item = Result<Bytes, io::Error>> {
         futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx))
+    }
+
+    #[test]
+    fn credential_value_uses_custom_scheme_and_defaults_to_bearer() {
+        let bot = credential_value("Bot", b"discord-secret\n").unwrap();
+        assert_eq!(bot.to_str().unwrap(), "Bot discord-secret");
+        assert!(bot.is_sensitive());
+
+        let bearer = credential_value("Bearer", b"api-secret").unwrap();
+        assert_eq!(bearer.to_str().unwrap(), "Bearer api-secret");
+        assert!(bearer.is_sensitive());
     }
 }

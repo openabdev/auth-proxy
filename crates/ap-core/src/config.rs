@@ -536,6 +536,8 @@ pub struct Route {
     pub surrogate_header: String,
     #[serde(default = "default_auth_header")]
     pub credential_header: String,
+    #[serde(default = "default_credential_scheme")]
+    pub credential_scheme: String,
     #[serde(default)]
     pub pass_headers: Vec<String>,
     #[serde(default)]
@@ -612,6 +614,31 @@ fn default_port() -> u16 {
 
 fn default_auth_header() -> String {
     "authorization".to_string()
+}
+
+fn default_credential_scheme() -> String {
+    "Bearer".to_string()
+}
+
+fn is_http_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
 }
 
 /// Parse and validate a config file. Returns the validated config or the first failing rule.
@@ -1024,6 +1051,14 @@ impl Config {
                         r.name
                     )));
                 }
+            }
+            if r.credential_scheme.is_empty()
+                || !r.credential_scheme.bytes().all(is_http_token_char)
+            {
+                return Err(invalid(format!(
+                    "route {:?}: credential_scheme must be a non-empty HTTP token",
+                    r.name
+                )));
             }
             for h in &r.pass_headers {
                 if !valid_header_name(h) {
@@ -2852,6 +2887,23 @@ paths = ["/api/v10/channels/", "/api/v10/users/@me"]
         assert!(load(&on).unwrap().probe.enabled);
         let bad = format!("{}\n[probe]\nenabled = true\n", base());
         expect_invalid(&bad, "[probe]");
+    }
+
+    #[test]
+    fn rejects_empty_or_malformed_credential_scheme() {
+        for bad_scheme in ["", "Bot token", "Bot\n", "Bot:"] {
+            let cfg = base().replace(
+                "error_shape = \"aws\"",
+                &format!("error_shape = \"aws\"\n    credential_scheme = {bad_scheme:?}"),
+            );
+            expect_invalid(&cfg, "credential_scheme");
+        }
+        let ok = base().replace(
+            "error_shape = \"aws\"",
+            "error_shape = \"aws\"\n    credential_scheme = \"Bot\"",
+        );
+        assert_eq!(load(&ok).unwrap().routes[0].credential_scheme, "Bot");
+        assert_eq!(load(&base()).unwrap().routes[0].credential_scheme, "Bearer");
     }
 
     #[test]

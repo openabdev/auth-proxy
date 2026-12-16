@@ -1,6 +1,6 @@
 # Evidence: runtime container hardening on a real k3s node (issue #24)
 
-Settings and rules: README "Runtime container hardening".
+Settings and rules: [docs/kubernetes-deployment.md#runtime-container-hardening](../kubernetes-deployment.md#runtime-container-hardening).
 
 ## Setup
 

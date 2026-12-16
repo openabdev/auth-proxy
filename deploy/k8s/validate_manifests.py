@@ -226,7 +226,7 @@ def main():
         ),
     )
 
-    # Credential Secret at-rest rules (docs: README "Credential Secret at-rest requirements").
+    # Credential Secret at-rest rules (docs: docs/kubernetes-deployment.md#credential-secret-at-rest-requirements).
     # Any volume that names the credential Secret anywhere must be a plain `secret` volume, so a
     # PVC, projected, hostPath or CSI volume cannot carry the credential.
     cred_named = sorted(
@@ -243,7 +243,7 @@ def main():
     cred_dir = "/var/run/auth-proxy/secrets"
     # Every container list in the Pod spec, ephemeral containers included. The API server rejects
     # ephemeralContainers on Pod create; they are added later through pods/ephemeralcontainers
-    # (a runtime gap, see README), but a manifest that carries them must not slip past.
+    # (a runtime gap, see docs/kubernetes-deployment.md#credential-secret-at-rest-requirements), but a manifest that carries them must not slip past.
     all_ctrs = (
         inits + spec.get("containers", []) + spec.get("ephemeralContainers", [])
     )

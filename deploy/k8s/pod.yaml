@@ -60,11 +60,11 @@ spec:
   shareProcessNamespace: false
   # Short on purpose: the proxy and the runtime hold no state that needs a long drain (the expiry
   # store is on its own volume), and a compromised runtime should not outlive its pod by the default
-  # 30 s. See "Runtime container hardening" in the README.
+  # 30 s. See docs/kubernetes-deployment.md#runtime-container-hardening.
   terminationGracePeriodSeconds: 10
   # Seccomp: the pod-level profile applies to every init and app container, and no container
   # overrides it (the validator fails on an override or on Unconfined). RuntimeDefault is enough for
-  # the runtime shim (measured on a k3s node, see the README). AppArmor is not set here, because a node without AppArmor refuses a pod that names
+  # the runtime shim (measured on a k3s node, see docs/kubernetes-deployment.md). AppArmor is not set here, because a node without AppArmor refuses a pod that names
   # a profile. To opt in on a node that has it, add to each container's securityContext (or to this
   # pod-level one):
   #   appArmorProfile:

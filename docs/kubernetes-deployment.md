@@ -1,5 +1,7 @@
 # Kubernetes deployment (Option A)
 
+**Applying the manifests:** Fill in [deploy/k8s/secrets.template.yaml](../deploy/k8s/secrets.template.yaml) and [deploy/k8s/identity-configmap.yaml](../deploy/k8s/identity-configmap.yaml), validate from the repo root with `python3 deploy/k8s/validate_manifests.py` (pre-apply check), and apply [deploy/k8s/pod.yaml](../deploy/k8s/pod.yaml).
+
 One pod runs four app containers (agent, runtime, proxy, egress), two checker containers
 (netcheck, netprobe) and three init containers (volume-prep, netinit, expiry-store-bootstrap). The agent reaches the proxy and egress over
 loopback, and the runtime over its own Unix socket. It has no path to the session socket, and it
@@ -205,8 +207,7 @@ verified against a cluster.
     administrator, safe to repeat ([Encrypting Confidential Data at Rest][k8s-encrypt]). **[doc]**
     The k3s `rotate-keys` stage `reencrypt_finished` covers the re-encryption on k3s
     ([k3s secrets-encrypt][k3s-enc]); rewriting `auth-proxy-kiro` explicitly is still cheap.
-  - Verify with the documented command: read the Secret out of etcd with `etcdctl get
-    /registry/secrets/auth-proxy/auth-proxy-kiro [...] | hexdump -C` and confirm the stored value
+  - Illustrative verification (most clusters require `--endpoints`, `--cacert`, `--cert`, and `--key` flags): read the Secret out of etcd with `etcdctl get /registry/secrets/auth-proxy/auth-proxy-kiro [...] | hexdump -C` and confirm the stored value
     starts with `k8s:enc:<provider>:v1:<keyname>` and not with plain JSON or protobuf; then
     `kubectl get secret` must still decode ([Encrypting Confidential Data at Rest][k8s-encrypt]).
     **[doc]** On k3s, `k3s secrets-encrypt status` is the cluster-level check. The page's

@@ -1,18 +1,20 @@
 # auth-proxy
 
-An agent never holds a real credential. `auth-proxy` sits between an agent and upstream APIs so the agent only sees a low-value caller key and a session-scoped surrogate; the proxy verifies the caller, enforces per-identity policy, swaps in the real credential over TLS, and writes an audit trail.
+An agent never holds a real credential in **sidecar credential-swap mode**: `auth-proxy` sits between an agent and upstream APIs so the agent only sees a caller key and a session-scoped surrogate, while the proxy verifies the caller, enforces per-identity policy, swaps in the real credential over TLS, and writes an audit trail.
+
+> **Passthrough exception (Muse pilot):** In **gated passthrough mode**, the proxy does *not* store or swap credentials — it forwards the caller's own `Authorization` header (held in memory for the duration of a held request) after allow/deny or human-approval gating ([docs/gated-passthrough-for-muse.md](docs/gated-passthrough-for-muse.md)).
 
 ![auth-proxy architecture: the agent holds only a surrogate; auth-proxy swaps in the real credential; ap-egress handles allowlisted CONNECT egress; the agent registers surrogates through the runtime, which registers them with the proxy over the session plane; per-UID netfilter rules and a self-check confine the agent. Passthrough mode is described in a note in the image.](docs/images/architecture.svg)
 
 ## What problem it solves
 
-- **Keep real credentials out of the agent context.** Even if an agent process or prompt is compromised, it holds only a revocable caller key / surrogate — never the upstream API key or bot token.
+- **Keep real credentials out of the agent context (sidecar mode).** Even if an agent process or prompt is compromised, it holds only a caller key and surrogate — never the upstream API key or bot token. (In gated passthrough mode, the caller's own `Authorization` transits the gate in memory; the gate constrains the agent, not the upstream platform.)
 - **Enforce per-identity policy and human approval.** Requests are canonicalized and checked against fail-closed per-identity TOML rules; gated passthrough routes can hold write requests for explicit human approval before forwarding upstream.
 - **Confine non-model egress.** `ap-egress` provides an allowlisted HTTP `CONNECT` proxy for git and package registries, resolving DNS itself and refusing private or IP-literal targets.
 
-## How it works
+## How it works (sidecar mode)
 
-An agent sends requests to a loopback proxy with a caller key and a surrogate. The proxy checks both, applies one real credential, and forwards the request over TLS. A runtime registers each session's surrogate with the proxy over a Unix socket (`session.sock`), proving its identity with an Ed25519 signature only it can make.
+In sidecar credential-swap mode, an agent sends requests to a loopback proxy with a caller key and a surrogate. The proxy checks both, applies one real credential, and forwards the request over TLS. A runtime registers each session's surrogate with the proxy over a Unix socket (`session.sock`), proving its identity with an Ed25519 signature only it can make.
 
 ```mermaid
 flowchart LR
@@ -75,7 +77,7 @@ flowchart LR
 ```
 
 - **Sidecar mode (in-cluster, Phase 1):** Runs as a same-pod sidecar next to runtime-managed agents (`openab-pty` / OpenAB). Per-UID iptables rules (`netinit` + `netcheck`/`netprobe`) isolate the agent to loopback ports `18080`/`18081`; surrogates have a 12 h absolute TTL, lease renewal, and synchronous revocation. See [docs/kubernetes-deployment.md](docs/kubernetes-deployment.md).
-- **Single-host service deployment (Muse gated passthrough pilot):** Serves external callers (such as Muse) with out-of-band caller keys. **Stage 1** enforces allow/deny prefix rules in passthrough mode (refusing non-granted writes with `423 no_grant`). **Stage 2** adds a `hold` verdict for human approval on Telegram (blocking or `hold_mode = "async"` polling) with optional fail-closed file audit (`[audit] mode = "fail_closed"`). See [docs/gated-passthrough-for-muse.md](docs/gated-passthrough-for-muse.md) and the stage runbooks below.
+- **Single-host service deployment (Muse gated passthrough pilot):** Serves external callers (such as Muse) with out-of-band caller keys (revoked by removing the identity from policy and hot-reloading). **Pilot only, not a general single-host product** — Phase 1 is unchanged and neither sub-shape (gate-held or platform-vault) is built. **Stage 1** enforces allow/deny prefix rules in passthrough mode (refusing non-granted writes with `423 no_grant`). **Stage 2** adds a `hold` verdict for human approval on Telegram (blocking or `hold_mode = "async"` polling) with optional fail-closed file audit (`[audit] mode = "fail_closed"`). See [docs/gated-passthrough-for-muse.md](docs/gated-passthrough-for-muse.md) and the stage runbooks below.
 
 ## Features
 
@@ -86,7 +88,7 @@ flowchart LR
 - **File-backed credential store** with atomic-swap reload on change
 - **Gated passthrough (`hold` + Telegram approval)** with optional `async` polling and fail-closed `fsync` audit ([durable audit](docs/design/durable-audit.md))
 - **Kubernetes Option A pod** with per-UID `iptables` isolation and manifest validator ([deploy/k8s/pod.yaml](deploy/k8s/pod.yaml), [docs/kubernetes-deployment.md](docs/kubernetes-deployment.md))
-- **41-row fail-closed test matrix** ([tests/matrix/matrix.py](tests/matrix/matrix.py))
+- **59-row fail-closed test matrix** (41 original + canonicalization/netfilter extensions) ([tests/matrix/matrix.py](tests/matrix/matrix.py))
 
 ## Documentation
 
@@ -100,7 +102,7 @@ flowchart LR
 | [docs/runbooks/muse-key-rotation.md](docs/runbooks/muse-key-rotation.md) | Caller key rotation runbook |
 | [docs/runbooks/netfilter-selfcheck.md](docs/runbooks/netfilter-selfcheck.md) | Per-UID netfilter rules, `netcheck`, and `netprobe` |
 | [docs/recipes/kiro-cli.md](docs/recipes/kiro-cli.md) | Per-upstream credential scope recipe (Kiro CLI) |
-| [docs/design/](docs/design/) | Architecture & design docs (`phase1.md`, `muse-gated-passthrough.md`, `muse-async-poll.md`, `durable-audit.md`, `runtime-split.md`, `webauthn-approval.md`) |
+| [docs/design/](docs/design/) | Architecture & design docs (`phase1.md`, `credsd-lessons.md`, `muse-gated-passthrough.md`, `muse-async-poll.md`, `durable-audit.md`, `runtime-split.md`, `webauthn-approval.md`) |
 | [docs/status/phase1.md](docs/status/phase1.md) | Phase 1 implementation status |
 | [docs/evidence/runtime-split.md](docs/evidence/runtime-split.md) | Cluster verification evidence for the runtime split |
 
@@ -108,5 +110,5 @@ flowchart LR
 
 - ECS / Fargate deployment (Option C) and Secrets Manager store (S2): deferred to a later phase
 - Phase 2 TLS interception (`CONNECT` with CA): no current CLI needs it
-- Connection cap for `ap-egress`, expiry record pruning/configurability, and aligning `unavailable` vs `broker_unavailable` hello 503 codes
+- 12 h absolute TTL configurability (expiry records are intentionally never pruned so a re-registered key cannot reset its 12 h cap; see [docs/design/phase1.md](docs/design/phase1.md)), and aligning `unavailable` vs `broker_unavailable` hello 503 codes
 - Live K8s cluster run in CI (currently manifest validator only) and constant-time runtime-proof signature check review

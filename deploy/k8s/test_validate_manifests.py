@@ -225,7 +225,7 @@ class ValidatorTests(unittest.TestCase):
             for v in pod["spec"]["volumes"]:
                 if v["name"] == "kiro-secret":
                     v["secret"]["defaultMode"] = 256  # 0400, unreadable to the proxy UID
-                    # Documented in README: a Secret volume file is not owned by the proxy UID.
+                    # Documented in docs/kubernetes-deployment.md#credential-secret-at-rest-requirements: a Secret volume file is not owned by the proxy UID.
 
         copy.edit_pod(mutate)
         self.assert_fails(copy, "credential-secret-mode-0444")

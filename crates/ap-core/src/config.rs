@@ -302,6 +302,7 @@ pub enum AuditSinkKind {
 #[serde(rename_all = "snake_case")]
 pub enum AuditFsync {
     PerRecord,
+    GroupCommit,
     /// Parsed so that the refusal names it; `fail_closed` rejects it.
     None,
 }
@@ -317,6 +318,8 @@ pub struct Audit {
     /// Absolute directory that holds the segments. Required for `sink = "file"`.
     pub dir: Option<String>,
     pub fsync: Option<AuditFsync>,
+    pub group_commit_max_ms: u64,
+    pub max_segment_bytes: u64,
     pub write_timeout_ms: u64,
     pub retry_ms: u64,
     pub channel_capacity: usize,
@@ -332,6 +335,8 @@ impl Default for Audit {
             sink: AuditSinkKind::Stdout,
             dir: None,
             fsync: None,
+            group_commit_max_ms: 5,
+            max_segment_bytes: 67_108_864,
             write_timeout_ms: 2000,
             retry_ms: 250,
             channel_capacity: 1024,
@@ -374,10 +379,21 @@ best_effort writes to stdout",
     if dir.trim_matches('/').is_empty() {
         return Err(invalid("audit: dir must not be the root directory"));
     }
-    if a.fsync != Some(AuditFsync::PerRecord) {
+    if !matches!(
+        a.fsync,
+        Some(AuditFsync::PerRecord | AuditFsync::GroupCommit)
+    ) {
         return Err(invalid(
-            "audit: mode = \"fail_closed\" needs fsync = \"per_record\"",
+            "audit: mode = \"fail_closed\" needs fsync = \"per_record\" or \"group_commit\"",
         ));
+    }
+    if a.group_commit_max_ms == 0 || a.group_commit_max_ms > 1000 {
+        return Err(invalid(
+            "audit: group_commit_max_ms must be between 1 and 1000",
+        ));
+    }
+    if a.max_segment_bytes < 1024 {
+        return Err(invalid("audit: max_segment_bytes must be at least 1024"));
     }
     for (name, zero) in [
         ("write_timeout_ms", a.write_timeout_ms == 0),
@@ -1569,7 +1585,7 @@ allow = ["github.com:443"]
         expect_invalid(&head, "fsync");
         expect_invalid(&format!("{head}fsync = \"none\"\n"), "fsync");
         // An unknown value, and the later-stage value, do not parse at all.
-        expect_parse_error(&format!("{head}fsync = \"group_commit\"\n"));
+        assert!(load(&format!("{head}fsync = \"group_commit\"\n")).is_ok());
         expect_parse_error(&format!("{head}fsync = \"sometimes\"\n"));
     }
 
@@ -1589,12 +1605,7 @@ allow = ["github.com:443"]
 
     #[test]
     fn later_stage_and_unknown_keys_are_rejected() {
-        for key in [
-            "group_commit_max_ms = 5",
-            "max_segment_bytes = 1048576",
-            "heartbeat_secs = 30",
-            "bogus = 1",
-        ] {
+        for key in ["heartbeat_secs = 30", "bogus = 1"] {
             expect_parse_error(&fc(&format!("{key}\n")));
         }
         expect_parse_error(&fc("mode = \"fail_closed\"\n"));

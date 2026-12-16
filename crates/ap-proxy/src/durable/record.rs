@@ -249,8 +249,16 @@ impl Record {
         route: &str,
         method: &str,
         raw_path: &str,
+        aws_target: Option<&str>,
     ) -> Result<Record, RecordError> {
         let (path, path_cut) = file_path(raw_path);
+        let (aws, aws_cut) = match aws_target {
+            Some(t) => {
+                let (t, cut) = truncate_marked(t, MAX_AWS_TARGET_BYTES);
+                (Some(t), cut)
+            }
+            None => (None, false),
+        };
         #[derive(Serialize)]
         struct Body<'a> {
             request_id: &'a str,
@@ -261,8 +269,9 @@ impl Record {
             route: &'a str,
             method: &'a str,
             path: &'a str,
+            aws_target: Option<&'a str>,
             #[serde(skip_serializing_if = "std::ops::Not::not")]
-            path_truncated: bool,
+            trunc: bool,
         }
         Self::from_body(
             Kind::Decision,
@@ -275,7 +284,8 @@ impl Record {
                 route,
                 method,
                 path: &path,
-                path_truncated: path_cut,
+                aws_target: aws.as_deref(),
+                trunc: path_cut || aws_cut,
             },
         )
     }

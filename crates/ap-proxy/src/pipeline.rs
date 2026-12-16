@@ -398,9 +398,11 @@ pub async fn handle(app: Arc<App>, req: Request) -> Response {
 
     // 6b. Stage 3 durable audit gate: record `decision` before the credential read/swap.
     if let Some(sink) = app.durable.as_ref() {
-        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let seq = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let request_id = format!("{seq:032x}");
+        let mut buf = [0u8; 16];
+        if getrandom::getrandom(&mut buf).is_err() {
+            return refuse(&app, &trail, Code::AuditUnavailable, shape);
+        }
+        let request_id = format!("{:032x}", u128::from_be_bytes(buf));
         let Ok(rec) = crate::durable::record::Record::decision(
             &request_id,
             crate::durable::record::Pipeline::Sidecar,
@@ -410,6 +412,7 @@ pub async fn handle(app: Arc<App>, req: Request) -> Response {
             &route.name,
             method,
             &ap.route_path,
+            trail.aws_target.as_deref(),
         ) else {
             return refuse(&app, &trail, Code::AuditUnavailable, shape);
         };

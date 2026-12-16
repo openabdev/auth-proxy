@@ -61,6 +61,7 @@ pub struct App {
     pub(crate) nonces: Mutex<NonceTable>,
     broker: Arc<dyn Broker>,
     pub(crate) audit: AuditSink,
+    pub(crate) durable: Option<Arc<crate::durable::DurableSink>>,
     client: reqwest::Client,
 }
 
@@ -114,6 +115,7 @@ impl App {
             nonces: Mutex::new(NonceTable::new()),
             broker,
             audit,
+            durable: None,
             client,
         }))
     }
@@ -393,6 +395,28 @@ pub async fn handle(app: Arc<App>, req: Request) -> Response {
     ) else {
         return refuse(&app, &trail, Code::PolicyDenied, shape);
     };
+
+    // 6b. Stage 3 durable audit gate: record `decision` before the credential read/swap.
+    if let Some(sink) = app.durable.as_ref() {
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let seq = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let request_id = format!("{seq:032x}");
+        let Ok(rec) = crate::durable::record::Record::decision(
+            &request_id,
+            crate::durable::record::Pipeline::Sidecar,
+            &identity.name,
+            Some(&bound.session),
+            Some(bound.generation),
+            &route.name,
+            method,
+            &ap.route_path,
+        ) else {
+            return refuse(&app, &trail, Code::AuditUnavailable, shape);
+        };
+        if sink.append_gating(rec).await.is_err() {
+            return refuse(&app, &trail, Code::AuditUnavailable, shape);
+        }
+    }
 
     // 7. Credential read. The value is held only for this request.
     let source = policy

@@ -43,6 +43,7 @@ pub enum Kind {
     ClaimAborted,
     Deny,
     DenyRateLimited,
+    Decision,
     Start,
     Gap,
     SegmentStart,
@@ -67,6 +68,7 @@ impl Kind {
             Kind::ClaimAborted => "claim_aborted",
             Kind::Deny => "deny",
             Kind::DenyRateLimited => "deny_rate_limited",
+            Kind::Decision => "decision",
             Kind::Start => "start",
             Kind::Gap => "gap",
             Kind::SegmentStart => "segment_start",
@@ -231,6 +233,49 @@ impl Record {
                 duration_ms: rec.duration_ms,
                 auth_present: rec.auth_present,
                 trunc,
+            },
+        )
+    }
+
+    /// A durable `decision` (allow) record written before the credential swap and before the
+    /// request is handed to the upstream client (stage 3).
+    #[allow(clippy::too_many_arguments)]
+    pub fn decision(
+        request_id: &str,
+        pipeline: Pipeline,
+        identity: &str,
+        session: Option<&str>,
+        generation: Option<u64>,
+        route: &str,
+        method: &str,
+        raw_path: &str,
+    ) -> Result<Record, RecordError> {
+        let (path, path_cut) = file_path(raw_path);
+        #[derive(Serialize)]
+        struct Body<'a> {
+            request_id: &'a str,
+            pipeline: &'static str,
+            identity: &'a str,
+            session: Option<&'a str>,
+            generation: Option<u64>,
+            route: &'a str,
+            method: &'a str,
+            path: &'a str,
+            #[serde(skip_serializing_if = "std::ops::Not::not")]
+            path_truncated: bool,
+        }
+        Self::from_body(
+            Kind::Decision,
+            &Body {
+                request_id,
+                pipeline: pipeline.as_str(),
+                identity,
+                session,
+                generation,
+                route,
+                method,
+                path: &path,
+                path_truncated: path_cut,
             },
         )
     }

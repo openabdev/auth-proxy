@@ -243,9 +243,11 @@ pub async fn run(opts: Options) -> i32 {
         }
     };
     if let Some(sink) = durable {
-        if let Some(inner) = Arc::get_mut(&mut app) {
-            inner.durable = Some(sink);
-        }
+        let Some(inner) = Arc::get_mut(&mut app) else {
+            eprintln!("auth-proxy: audit: cannot attach durable sink to shared App");
+            return 2;
+        };
+        inner.durable = Some(sink);
     }
 
     let agent_listener = match listener::bind_loopback(listen).await {

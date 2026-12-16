@@ -259,6 +259,10 @@ impl Record {
             }
             None => (None, false),
         };
+        let norm_method = match method {
+            "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS" => method,
+            _ => "other",
+        };
         #[derive(Serialize)]
         struct Body<'a> {
             request_id: &'a str,
@@ -282,7 +286,7 @@ impl Record {
                 session,
                 generation,
                 route,
-                method,
+                method: norm_method,
                 path: &path,
                 aws_target: aws.as_deref(),
                 trunc: path_cut || aws_cut,
@@ -708,6 +712,31 @@ mod tests {
         let r = Record::from_hold(&h).unwrap();
         assert_eq!(r.check_size(4096), Err(RecordError::TooLarge));
         assert_eq!(r.check_size(1 << 20), Ok(()));
+    }
+
+    #[test]
+    fn decision_record_schema_trunc_and_method_normalization() {
+        let r = Record::decision(
+            "0123456789abcdef0123456789abcdef",
+            Pipeline::Sidecar,
+            "pty-team-a",
+            Some("sess-1"),
+            Some(2),
+            "kiro-krs",
+            "MKCOL",
+            &format!("/{}", "a".repeat(2000)),
+            Some("AmazonCodeWhispererStreamingService.GenerateAssistantResponse"),
+        )
+        .unwrap();
+        assert_eq!(r.kind, Kind::Decision);
+        let v: serde_json::Value = serde_json::from_str(&format!("{{{}}}", r.body)).unwrap();
+        assert_eq!(v["method"], "other");
+        assert_eq!(v["pipeline"], "sidecar");
+        assert_eq!(v["trunc"], true);
+        assert_eq!(
+            v["aws_target"],
+            "AmazonCodeWhispererStreamingService.GenerateAssistantResponse"
+        );
     }
 
     #[test]

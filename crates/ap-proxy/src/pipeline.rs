@@ -299,6 +299,9 @@ pub async fn handle(app: Arc<App>, req: Request) -> Response {
     let started = Instant::now();
     let (parts, body) = req.into_parts();
     let mut trail = Trail::new(started, parts.method.as_str());
+    let mut req_id_buf = [0u8; 16];
+    let req_id_ok = getrandom::getrandom(&mut req_id_buf).is_ok();
+    let request_id = format!("{:032x}", u128::from_be_bytes(req_id_buf));
 
     // 1. CONNECT and WebSocket upgrades are refused before anything else is read.
     if parts.method == Method::CONNECT {
@@ -398,11 +401,9 @@ pub async fn handle(app: Arc<App>, req: Request) -> Response {
 
     // 6b. Stage 3 durable audit gate: record `decision` before the credential read/swap.
     if let Some(sink) = app.durable.as_ref() {
-        let mut buf = [0u8; 16];
-        if getrandom::getrandom(&mut buf).is_err() {
+        if !req_id_ok {
             return refuse(&app, &trail, Code::AuditUnavailable, shape);
         }
-        let request_id = format!("{:032x}", u128::from_be_bytes(buf));
         let Ok(rec) = crate::durable::record::Record::decision(
             &request_id,
             crate::durable::record::Pipeline::Sidecar,

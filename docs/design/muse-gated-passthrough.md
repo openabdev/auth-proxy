@@ -17,7 +17,7 @@ this text.
 
 This document supersedes, for this PoC only, two earlier sketches: the "platform vault path" in the
 README Deployment models section, and the parked-and-polled design in
-[#5](https://github.com/openabdev/auth-proxy/issues/5). It does not change Phase 1.
+[#5](https://github.com/openabdev/openab-sentinel/issues/5). It does not change Phase 1.
 
 ## How claims are labelled
 
@@ -957,7 +957,7 @@ All of these are changes to code that exists on `main` [I, files cited].
   surrogate registry, token directory, lease and expiry store [I README Features; session-plane.md].
 - `ap-egress`, the CONNECT allowlist, and the per-UID iptables pod layout.
 - `ap-client`, `ap-runtime-shim`.
-- Per-route `credential_scheme` ([#12](https://github.com/openabdev/auth-proxy/issues/12)). It exists
+- Per-route `credential_scheme` ([#12](https://github.com/openabdev/openab-sentinel/issues/12)). It exists
   because the swap path hard-codes `Bearer` [I forward.rs `credential_value`; issue #12]. In passthrough
   mode the scheme is whatever Muse sends, so #12 does not block this PoC.
 
@@ -1259,7 +1259,7 @@ Open questions 1 to 4 are stage 1 blockers.
 
 Read from the worktree (`origin/main` at `b3f7864`, the merge of PR #11) [M `git log`]:
 
-- Issues #5, #6 (with comments) and #12, via `gh issue view N --repo openabdev/auth-proxy --comments`.
+- Issues #5, #6 (with comments) and #12, via `gh issue view N --repo openabdev/openab-sentinel --comments`.
 - `docs/design/phase1.md` (labelling, section 4 pipeline and error contract, section 8), `README.md`
   (Deployment models, Features, Todos).
 - `crates/ap-core`: `policy.rs`, `headers.rs`, `canon.rs`, `config.rs`, `audit.rs`, `error.rs`.

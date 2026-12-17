@@ -1,11 +1,11 @@
-# auth-proxy Phase 1 design
+# OAB Sentinel Phase 1 design
 
 - **Status:** Q1, Q2 and Q3 are decided (Q1-B, Q2-A for Kubernetes only, Q3-A with egress
   Q3-E2). Each question section records who decided it and the conditions attached. The ECS
   (Option C) parts are **deferred to a later phase, not rejected**; sections that describe them
   are marked. Everything else in this document follows from decisions already made or is proposed
   for review with the doc.
-- **RFC:** openabdev/auth-proxy#1 (including "Placement and egress enforcement" and the Phase 0
+- **RFC:** openabdev/openab-sentinel#1 (including "Placement and egress enforcement" and the Phase 0
   results comment).
 - **Evidence:** branch `spike/phase0`: `spike/exp1/` (CLI surrogate probes), `spike/exp2/`
   (proxy bake-off and the 25-case fail-closed matrix, raw output in `spike/exp2/results/`),

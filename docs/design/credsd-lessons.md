@@ -1,7 +1,7 @@
 # Design lessons from AWS Credential Daemon (credsd)
 
 Status: design note, recorded 2026-12-01. Not a decision record; it collects design ideas
-auth-proxy can borrow from credsd, for use in future issues and design work (notably the
+OAB Sentinel can borrow from credsd, for use in future issues and design work (notably the
 `require_approval` work in #5).
 
 ## Background
@@ -12,19 +12,19 @@ Apache 2.0): long-term credentials are sealed in a hardware-backed keystore on t
 can only *borrow* short-lived, scope-down session credentials from the daemon. Nothing
 long-lived sits in the local file system any more.
 
-credsd and auth-proxy operate at different layers and are complementary, not competing:
+credsd and OAB Sentinel operate at different layers and are complementary, not competing:
 
 - **credsd** is a host-layer vault/issuer: AWS credentials only, hardware-backed, answers
   "where does the real secret live, and who may borrow it".
-- **auth-proxy** is an egress-layer policy/approval/audit point: any upstream, answers
+- **OAB Sentinel** is an egress-layer policy/approval/audit point: any upstream, answers
   "which agent, under which policy, with whose approval, may send this out".
 
-## Six lessons for auth-proxy
+## Six lessons for OAB Sentinel
 
 ### 1. Caller identity should be kernel-backed, not self-asserted
 
 credsd authenticates callers by the kernel-confirmed uid; a process cannot impersonate
-another. auth-proxy currently authenticates callers by caller key + Ed25519 surrogate,
+another. OAB Sentinel currently authenticates callers by caller key + Ed25519 surrogate,
 i.e. possession of a credential, which can be stolen and replayed.
 
 Borrow: on the loopback path, additionally verify the connecting process with peer
@@ -55,7 +55,7 @@ not on every request. Approving everything leads to approval fatigue and reflexi
 
 credsd seals its master key in the Secure Enclave / TPM.
 
-Borrow: auth-proxy's vault master key and the surrogate signing keys should not live at
+Borrow: OAB Sentinel's vault master key and the surrogate signing keys should not live at
 file level only; at minimum the signing key should be hardware-sealed where the platform
 offers it.
 
@@ -63,18 +63,18 @@ offers it.
 
 Every issuance in credsd is written to a local audit log, and only the daemon can write it.
 
-Borrow: auth-proxy's audit log should be append-only, writable only by the proxy, neither
+Borrow: OAB Sentinel's audit log should be append-only, writable only by the proxy, neither
 readable nor modifiable by agents. In an incident, the log's trustworthiness is its value.
 
 ### 6. Degradation must be explicit
 
 credsd's documentation states plainly that the file backend has no hardware protection.
 
-Borrow: when auth-proxy is deployed without a hardware keystore, startup and status output
+Borrow: when OAB Sentinel is deployed without a hardware keystore, startup and status output
 must state the current protection level instead of silently degrading. For a security
 product, honesty about degradation is part of the design.
 
-## What auth-proxy has that credsd does not (sharing back)
+## What OAB Sentinel has that credsd does not (sharing back)
 
 - The `require_approval` human-in-the-loop flow: pending-approval queue, approval UI,
   deferred execution and result delivery.
@@ -88,7 +88,7 @@ product, honesty about degradation is part of the design.
 - credsd is a preview: its socket API and on-disk format may change. Any integration must
   sit behind an adapter and must not be welded into the proxy core.
 - credsd identifies callers by OS uid; several agents sharing one uid are indistinguishable
-  to it. auth-proxy's own caller check remains necessary and is not replaced by credsd.
+  to it. OAB Sentinel's own caller check remains necessary and is not replaced by credsd.
 
 ## References
 

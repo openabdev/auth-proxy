@@ -599,34 +599,69 @@ pub struct BodyPredicate {
     pub value: Option<BodyValue>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RawGrant {
+    identity: String,
+    #[serde(default)]
+    credential: String,
+    route: String,
+    methods: Vec<String>,
+    #[serde(default)]
+    paths: Vec<String>,
+    #[serde(default)]
+    path_patterns: Vec<String>,
+    #[serde(default)]
+    aws_targets: Vec<String>,
+    #[serde(default)]
+    decision: Option<Decision>,
+    #[serde(default)]
+    body_predicates: Vec<BodyPredicate>,
+    #[serde(default)]
+    graphql_mutations: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+#[serde(from = "RawGrant")]
 pub struct Grant {
     pub identity: String,
     /// Required on swap routes, forbidden on passthrough routes (empty).
-    #[serde(default)]
     pub credential: String,
     pub route: String,
     pub methods: Vec<String>,
     /// Prefix paths. At least one of `paths` and `path_patterns` is required.
-    #[serde(default)]
     pub paths: Vec<String>,
     /// Whole-path segment patterns (`/a/*/b`), or prefix subtree ending with `/**`
     /// (`/a/*/b/**`). A segment is a literal or `*` for exactly one non-empty segment.
     /// Passthrough routes only. Required for `hold`.
-    #[serde(default)]
     pub path_patterns: Vec<String>,
-    #[serde(default)]
     pub aws_targets: Vec<String>,
     /// `allow` (default) or `hold` (passthrough routes, `path_patterns` only).
-    #[serde(default)]
     pub decision: Decision,
+    /// Whether `decision` was explicitly set in config (required for classification-bearing grants).
+    decision_explicit: bool,
     /// Optional JSON-pointer body predicates (passthrough routes only; all must match).
-    #[serde(default)]
     pub body_predicates: Vec<BodyPredicate>,
     /// Optional GraphQL mutation root selection field names (passthrough `POST` only).
-    #[serde(default)]
     pub graphql_mutations: Vec<String>,
+}
+
+impl From<RawGrant> for Grant {
+    fn from(raw: RawGrant) -> Self {
+        Self {
+            identity: raw.identity,
+            credential: raw.credential,
+            route: raw.route,
+            methods: raw.methods,
+            paths: raw.paths,
+            path_patterns: raw.path_patterns,
+            aws_targets: raw.aws_targets,
+            decision_explicit: raw.decision.is_some(),
+            decision: raw.decision.unwrap_or(Decision::Allow),
+            body_predicates: raw.body_predicates,
+            graphql_mutations: raw.graphql_mutations,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -1576,6 +1611,14 @@ impl Config {
                         "grant aws_target {t:?} must be a non-empty token"
                     )));
                 }
+            }
+            if (!g.body_predicates.is_empty() || !g.graphql_mutations.is_empty())
+                && !g.decision_explicit
+            {
+                return Err(invalid(format!(
+                    "grant for identity {:?} on route {:?}: classification-bearing grant with body_predicates or graphql_mutations must specify decision explicitly",
+                    g.identity, g.route
+                )));
             }
             for (idx, bp) in g.body_predicates.iter().enumerate() {
                 valid_json_pointer(&bp.pointer).map_err(|why| {
@@ -3231,6 +3274,84 @@ body_predicates = [{{ pointer = "/state/reason", op = "exists" }}]
         assert!(load(&array_val).is_err());
         let table_val = valid.replace(r#"value = "closed""#, "value = { a = 1 }");
         assert!(load(&table_val).is_err());
+    }
+
+    #[test]
+    fn classification_grant_requires_explicit_decision() {
+        let base = r#"
+version = 1
+[listen]
+proxy = "127.0.0.1:8443"
+[limits]
+max_body_bytes = 65536
+[passthrough]
+public_authority = "gate.example.test"
+[[identity]]
+name = "muse"
+caller_key_sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+[[route]]
+name = "github"
+mode = "passthrough"
+host = "api.github.com"
+"#;
+
+        let bp_missing = format!(
+            r#"{base}
+[[grant]]
+identity = "muse"
+route = "github"
+methods = ["PATCH"]
+path_patterns = ["/repos/*/*/issues/*"]
+body_predicates = [{{ pointer = "/state", op = "eq", value = "closed" }}]
+"#
+        );
+        let err = load(&bp_missing).unwrap_err().to_string();
+        assert!(
+            err.contains("must specify decision explicitly"),
+            "unexpected error: {err}"
+        );
+
+        let bp_hold = format!(
+            r#"{base}
+[[grant]]
+identity = "muse"
+route = "github"
+methods = ["PATCH"]
+path_patterns = ["/repos/*/*/issues/*"]
+decision = "hold"
+body_predicates = [{{ pointer = "/state", op = "eq", value = "closed" }}]
+"#
+        );
+        assert!(load(&bp_hold).is_ok());
+
+        let gql_missing = format!(
+            r#"{base}
+[[grant]]
+identity = "muse"
+route = "github"
+methods = ["POST"]
+path_patterns = ["/graphql"]
+graphql_mutations = ["mergePullRequest"]
+"#
+        );
+        let err = load(&gql_missing).unwrap_err().to_string();
+        assert!(
+            err.contains("must specify decision explicitly"),
+            "unexpected error: {err}"
+        );
+
+        let gql_hold = format!(
+            r#"{base}
+[[grant]]
+identity = "muse"
+route = "github"
+methods = ["POST"]
+path_patterns = ["/graphql"]
+decision = "hold"
+graphql_mutations = ["mergePullRequest"]
+"#
+        );
+        assert!(load(&gql_hold).is_ok());
     }
 
     #[test]

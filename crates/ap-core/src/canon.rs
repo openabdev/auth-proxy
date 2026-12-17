@@ -127,6 +127,29 @@ pub fn path_ambiguous_passthrough(p: &str) -> bool {
     path_ambiguous_with(p, true)
 }
 
+/// Strip `;...` path parameters from each `/`-separated segment of `p`.
+///
+/// Returns `None` when `p` contains no raw `;`, avoiding allocation on the common path.
+/// Used by classified/hold policy evaluation so a path-parameter spelling variant
+/// (`/graphql;x=1`) cannot evade an exact-path conditional hold while still matching
+/// a broader allow prefix.
+pub fn strip_path_params(p: &str) -> Option<String> {
+    if !p.contains(';') {
+        return None;
+    }
+    let mut out = String::with_capacity(p.len());
+    for (i, seg) in p.split('/').enumerate() {
+        if i > 0 {
+            out.push('/');
+        }
+        match seg.split_once(';') {
+            Some((base, _)) => out.push_str(base),
+            None => out.push_str(seg),
+        }
+    }
+    Some(out)
+}
+
 fn path_ambiguous_with(p: &str, refuse_unreserved: bool) -> bool {
     if p.contains('\\')
         || p.bytes()

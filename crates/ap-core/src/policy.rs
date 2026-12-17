@@ -200,6 +200,27 @@ impl Snapshot {
             Some(g) if !g.is_empty() => g,
             _ => return Err(Code::PolicyEmpty),
         };
+        // A raw `;` path parameter on any classified or held path fails canonicalization and
+        // therefore fails closed to Hold, preventing an exact-path conditional hold from being
+        // bypassed while a broader allow prefix still matches. Non-classified paths are unaffected.
+        if let Some(stripped) = crate::canon::strip_path_params(path) {
+            let hits_classified_or_hold = grants.iter().any(|g| {
+                g.route == route
+                    && g.methods.iter().any(|m| m == method)
+                    && (g.decision == Decision::Hold
+                        || !g.body_predicates.is_empty()
+                        || !g.graphql_mutations.is_empty())
+                    && (g.paths.iter().any(|p| stripped.starts_with(p.as_str()))
+                        || g.path_patterns
+                            .iter()
+                            .any(|p| pattern_matches(p, &stripped))
+                        || g.paths.iter().any(|p| path.starts_with(p.as_str()))
+                        || g.path_patterns.iter().any(|p| pattern_matches(p, path)))
+            });
+            if hits_classified_or_hold {
+                return Ok(Verdict::Hold);
+            }
+        }
         let mut verdict = None;
         // The trailing-slash spelling of a held resource is the same resource. A hold pattern
         // matches whole paths only, so it never claims `/x/` and an allow prefix could carry it
@@ -285,10 +306,104 @@ impl Snapshot {
     }
 }
 
+/// Parse JSON while rejecting duplicate object keys at any nesting depth.
+/// Returns `Err(())` on malformed JSON, duplicate keys, non-finite numbers, or trailing bytes.
+fn parse_json_no_dup_keys(bytes: &[u8]) -> Result<serde_json::Value, ()> {
+    use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
+    use std::fmt;
+
+    struct StrictValue;
+
+    impl<'de> DeserializeSeed<'de> for StrictValue {
+        type Value = serde_json::Value;
+
+        fn deserialize<D: Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> Result<Self::Value, D::Error> {
+            deserializer.deserialize_any(self)
+        }
+    }
+
+    impl<'de> Visitor<'de> for StrictValue {
+        type Value = serde_json::Value;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a JSON value without duplicate object keys")
+        }
+
+        fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+            Ok(serde_json::Value::Bool(v))
+        }
+
+        fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+            Ok(serde_json::Value::Number(v.into()))
+        }
+
+        fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(serde_json::Value::Number(v.into()))
+        }
+
+        fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+            serde_json::Number::from_f64(v)
+                .map(serde_json::Value::Number)
+                .ok_or_else(|| E::custom("non-finite float"))
+        }
+
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(serde_json::Value::String(v.to_owned()))
+        }
+
+        fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+            Ok(serde_json::Value::String(v))
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(serde_json::Value::Null)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(serde_json::Value::Null)
+        }
+
+        fn visit_some<D: Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> Result<Self::Value, D::Error> {
+            deserializer.deserialize_any(self)
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut vec = Vec::new();
+            while let Some(elem) = seq.next_element_seed(StrictValue)? {
+                vec.push(elem);
+            }
+            Ok(serde_json::Value::Array(vec))
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map_access: A) -> Result<Self::Value, A::Error> {
+            let mut map = serde_json::Map::new();
+            while let Some(key) = map_access.next_key::<String>()? {
+                if map.contains_key(&key) {
+                    return Err(serde::de::Error::custom("duplicate JSON key"));
+                }
+                let val = map_access.next_value_seed(StrictValue)?;
+                map.insert(key, val);
+            }
+            Ok(serde_json::Value::Object(map))
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    let val = StrictValue.deserialize(&mut de).map_err(|_| ())?;
+    de.end().map_err(|_| ())?;
+    Ok(val)
+}
+
 /// Evaluate all JSON-pointer predicates against `bytes`.
-/// Returns `Err(())` on malformed JSON or non-scalar `eq` targets (caller must fail closed to `Hold`).
+/// Returns `Err(())` on malformed JSON, duplicate keys, or non-scalar `eq` targets (caller must fail closed to `Hold`).
 fn eval_body_predicates(preds: &[BodyPredicate], bytes: &[u8]) -> Result<bool, ()> {
-    let doc: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| ())?;
+    let doc = parse_json_no_dup_keys(bytes)?;
     for pred in preds {
         let resolved = doc.pointer(&pred.pointer);
         match pred.op {
@@ -405,7 +520,7 @@ fn classify_graphql<'a>(query_src: &'a str) -> Result<GraphQlOp<'a>, ()> {
 }
 
 fn eval_graphql_grant(decision: Decision, configured: &[String], bytes: &[u8]) -> GraphQlOutcome {
-    let Ok(body) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+    let Ok(body) = parse_json_no_dup_keys(bytes) else {
         return GraphQlOutcome::FailClosedHold;
     };
     let Some(query_str) = body.get("query").and_then(|q| q.as_str()) else {
@@ -1301,6 +1416,226 @@ graphql_mutations = ["mergePullRequest"]
                 "POST",
                 "/graphql",
                 Some(br#"{"operationName":"Q","query":"query Q { viewer { login } } mutation M { mergePullRequest(input: {}) { clientMutationId } }"}"#),
+            ),
+            Ok(Verdict::Hold)
+        );
+    }
+
+    #[test]
+    fn path_param_on_classified_or_hold_path_fails_closed_while_non_classified_unaffected() {
+        let cfg = crate::config::load(
+            r#"
+version = 1
+[listen]
+proxy = "127.0.0.1:8443"
+[limits]
+max_body_bytes = 65536
+[passthrough]
+public_authority = "gate.example.test"
+[[identity]]
+name = "muse"
+caller_key_sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+[[route]]
+name = "github"
+mode = "passthrough"
+host = "api.github.com"
+[[grant]]
+identity = "muse"
+route = "github"
+methods = ["GET", "POST", "PATCH"]
+paths = ["/"]
+decision = "allow"
+[[grant]]
+identity = "muse"
+route = "github"
+methods = ["PUT"]
+path_patterns = ["/repos/*/*/pulls/*/merge"]
+decision = "hold"
+[[grant]]
+identity = "muse"
+route = "github"
+methods = ["PATCH"]
+path_patterns = ["/repos/*/*/issues/*"]
+decision = "hold"
+body_predicates = [{ pointer = "/state", op = "eq", value = "closed" }]
+[[grant]]
+identity = "muse"
+route = "github"
+methods = ["POST"]
+path_patterns = ["/graphql"]
+decision = "hold"
+graphql_mutations = ["mergePullRequest"]
+"#,
+        )
+        .unwrap();
+        let snap = Snapshot::from_config(&cfg);
+
+        // Plain spelling of held/classified endpoints -> Hold
+        assert_eq!(
+            snap.evaluate_verdict_with_body(
+                "muse",
+                "github",
+                "PUT",
+                "/repos/o/r/pulls/1/merge",
+                None
+            ),
+            Ok(Verdict::Hold)
+        );
+        assert_eq!(
+            snap.evaluate_verdict_with_body(
+                "muse",
+                "github",
+                "POST",
+                "/graphql",
+                Some(
+                    br#"{"query":"mutation { mergePullRequest(input: {}) { clientMutationId } }"}"#
+                ),
+            ),
+            Ok(Verdict::Hold)
+        );
+
+        // Raw `;` path parameter spelling on classified/held paths -> fail closed to Hold
+        assert_eq!(
+            snap.evaluate_verdict_with_body(
+                "muse",
+                "github",
+                "PUT",
+                "/repos/o/r/pulls/1/merge;x=1",
+                None,
+            ),
+            Ok(Verdict::Hold)
+        );
+        assert_eq!(
+            snap.evaluate_verdict_with_body(
+                "muse",
+                "github",
+                "PATCH",
+                "/repos/o/r/issues/1;v=2",
+                Some(br#"{"state":"open"}"#),
+            ),
+            Ok(Verdict::Hold)
+        );
+        assert_eq!(
+            snap.evaluate_verdict_with_body(
+                "muse",
+                "github",
+                "POST",
+                "/graphql;v=1",
+                Some(br#"{"query":"query { viewer { login } }"}"#),
+            ),
+            Ok(Verdict::Hold)
+        );
+
+        // Non-classified paths with `;` are unaffected
+        assert_eq!(
+            snap.evaluate_verdict_with_body(
+                "muse",
+                "github",
+                "GET",
+                "/repos/o/r/issues/1;v=2",
+                None
+            ),
+            Ok(Verdict::Allow)
+        );
+        assert_eq!(
+            snap.evaluate_verdict_with_body("muse", "github", "POST", "/other/x;y=1", None),
+            Ok(Verdict::Allow)
+        );
+    }
+
+    #[test]
+    fn duplicate_json_keys_fail_closed_to_hold() {
+        let cfg = crate::config::load(
+            r#"
+version = 1
+[listen]
+proxy = "127.0.0.1:8443"
+[limits]
+max_body_bytes = 65536
+[passthrough]
+public_authority = "gate.example.test"
+[[identity]]
+name = "muse"
+caller_key_sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+[[route]]
+name = "github"
+mode = "passthrough"
+host = "api.github.com"
+[[grant]]
+identity = "muse"
+route = "github"
+methods = ["PATCH", "POST"]
+paths = ["/"]
+decision = "allow"
+[[grant]]
+identity = "muse"
+route = "github"
+methods = ["PATCH"]
+path_patterns = ["/repos/*/*/issues/*"]
+decision = "hold"
+body_predicates = [{ pointer = "/state", op = "eq", value = "closed" }]
+[[grant]]
+identity = "muse"
+route = "github"
+methods = ["POST"]
+path_patterns = ["/graphql"]
+decision = "hold"
+graphql_mutations = ["mergePullRequest"]
+"#,
+        )
+        .unwrap();
+        let snap = Snapshot::from_config(&cfg);
+
+        // Duplicate JSON keys in body_predicates -> fail closed to Hold regardless of order
+        assert_eq!(
+            snap.evaluate_verdict_with_body(
+                "muse",
+                "github",
+                "PATCH",
+                "/repos/o/r/issues/1",
+                Some(br#"{"state":"closed","state":"open"}"#),
+            ),
+            Ok(Verdict::Hold)
+        );
+        assert_eq!(
+            snap.evaluate_verdict_with_body(
+                "muse",
+                "github",
+                "PATCH",
+                "/repos/o/r/issues/1",
+                Some(br#"{"state":"open","state":"closed"}"#),
+            ),
+            Ok(Verdict::Hold)
+        );
+        // Nested duplicate keys -> fail closed to Hold
+        assert_eq!(
+            snap.evaluate_verdict_with_body(
+                "muse",
+                "github",
+                "PATCH",
+                "/repos/o/r/issues/1",
+                Some(br#"{"meta":{"k":1,"k":2},"state":"open"}"#),
+            ),
+            Ok(Verdict::Hold)
+        );
+        // Duplicate GraphQL `query` key -> fail closed to Hold
+        assert_eq!(
+            snap.evaluate_verdict_with_body(
+                "muse",
+                "github",
+                "POST",
+                "/graphql",
+                Some(br#"{"query":"mutation { mergePullRequest(input: {}) { clientMutationId } }","query":"query { viewer { login } }"}"#),
+            ),
+            Ok(Verdict::Hold)
+        );
+        assert_eq!(
+            snap.evaluate_verdict_with_body(
+                "muse",
+                "github",
+                "POST",
+                "/graphql",
+                Some(br#"{"query":"query { viewer { login } }","query":"mutation { mergePullRequest(input: {}) { clientMutationId } }"}"#),
             ),
             Ok(Verdict::Hold)
         );

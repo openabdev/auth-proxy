@@ -217,3 +217,51 @@ async fn refused_request_audit_holds_no_caller_key_surrogate_or_credential() {
     assert!(!text.contains(CREDENTIAL), "credential in audit");
     assert_eq!(up.hits.load(Ordering::SeqCst), 0);
 }
+
+#[tokio::test]
+async fn stage3_durable_gate_blocks_upstream_and_logs_decision() {
+    let up: Upstream = start_upstream().await;
+    let mut f = Fixture::new("stage3", &up);
+    let surrogate = register_session(&f.app, IDENTITY, "sess-1", 1);
+
+    // (d) Unconfigured durable sink behaves as before (200 OK).
+    let (s0, _, _) = run_request(&f.app, agent_request("POST", "/", &f.caller, &surrogate)).await;
+    assert_eq!(s0, StatusCode::OK);
+    assert_eq!(up.hits.load(Ordering::SeqCst), 1);
+
+    // (b) Healthy durable sink: decision record is persisted and request succeeds.
+    let mem = crate::durable::fault::MemFs::new();
+    let audit_cfg = ap_core::config::Audit {
+        mode: ap_core::config::AuditMode::FailClosed,
+        sink: ap_core::config::AuditSinkKind::File,
+        dir: Some("/tmp/ap-stage3".to_owned()),
+        fsync: Some(ap_core::config::AuditFsync::PerRecord),
+        ..Default::default()
+    };
+    let mut params = crate::durable::writer::Params::from_config(&audit_cfg);
+    params.ready_writes = 0;
+    let sink = crate::durable::DurableSink::start(Box::new(mem.clone()), params, Arc::new(|_| {}))
+        .unwrap();
+    Arc::get_mut(&mut f.app).unwrap().durable = Some(sink.clone());
+    let (s1, _, _) = run_request(&f.app, agent_request("POST", "/", &f.caller, &surrogate)).await;
+    assert_eq!(s1, StatusCode::OK);
+    let hits_before_fail = up.hits.load(Ordering::SeqCst);
+    let lines = mem.lines();
+    assert!(
+        lines.iter().any(|l| l.contains("\"kind\":\"decision\"")),
+        "expected decision record in {lines:?}"
+    );
+
+    // (a) + (c) Failed durable sink (shut down): 503 audit_unavailable + zero upstream contact.
+    sink.shutdown().await;
+    let (s2, _, body2) =
+        run_request(&f.app, agent_request("POST", "/", &f.caller, &surrogate)).await;
+    assert_eq!(s2, StatusCode::SERVICE_UNAVAILABLE);
+    let body2_str = String::from_utf8_lossy(&body2);
+    assert!(body2_str.contains("audit_unavailable"), "{body2_str}");
+    assert_eq!(
+        up.hits.load(Ordering::SeqCst),
+        hits_before_fail,
+        "upstream must not be hit on gate failure"
+    );
+}

@@ -43,6 +43,7 @@ pub enum Kind {
     ClaimAborted,
     Deny,
     DenyRateLimited,
+    Decision,
     Start,
     Gap,
     SegmentStart,
@@ -67,6 +68,7 @@ impl Kind {
             Kind::ClaimAborted => "claim_aborted",
             Kind::Deny => "deny",
             Kind::DenyRateLimited => "deny_rate_limited",
+            Kind::Decision => "decision",
             Kind::Start => "start",
             Kind::Gap => "gap",
             Kind::SegmentStart => "segment_start",
@@ -231,6 +233,64 @@ impl Record {
                 duration_ms: rec.duration_ms,
                 auth_present: rec.auth_present,
                 trunc,
+            },
+        )
+    }
+
+    /// A durable `decision` (allow) record written before the credential swap and before the
+    /// request is handed to the upstream client (stage 3).
+    #[allow(clippy::too_many_arguments)]
+    pub fn decision(
+        request_id: &str,
+        pipeline: Pipeline,
+        identity: &str,
+        session: Option<&str>,
+        generation: Option<u64>,
+        route: &str,
+        method: &str,
+        raw_path: &str,
+        aws_target: Option<&str>,
+    ) -> Result<Record, RecordError> {
+        let (path, path_cut) = file_path(raw_path);
+        let (aws, aws_cut) = match aws_target {
+            Some(t) => {
+                let (t, cut) = truncate_marked(t, MAX_AWS_TARGET_BYTES);
+                (Some(t), cut)
+            }
+            None => (None, false),
+        };
+        let norm_method = match method {
+            "GET" | "HEAD" | "POST" | "PUT" | "DELETE" | "CONNECT" | "OPTIONS" | "TRACE"
+            | "PATCH" => method,
+            _ => "other",
+        };
+        #[derive(Serialize)]
+        struct Body<'a> {
+            request_id: &'a str,
+            pipeline: &'static str,
+            identity: &'a str,
+            session: Option<&'a str>,
+            generation: Option<u64>,
+            route: &'a str,
+            method: &'a str,
+            path: &'a str,
+            aws_target: Option<&'a str>,
+            #[serde(skip_serializing_if = "std::ops::Not::not")]
+            trunc: bool,
+        }
+        Self::from_body(
+            Kind::Decision,
+            &Body {
+                request_id,
+                pipeline: pipeline.as_str(),
+                identity,
+                session,
+                generation,
+                route,
+                method: norm_method,
+                path: &path,
+                aws_target: aws.as_deref(),
+                trunc: path_cut || aws_cut,
             },
         )
     }
@@ -653,6 +713,51 @@ mod tests {
         let r = Record::from_hold(&h).unwrap();
         assert_eq!(r.check_size(4096), Err(RecordError::TooLarge));
         assert_eq!(r.check_size(1 << 20), Ok(()));
+    }
+
+    #[test]
+    fn decision_record_schema_trunc_and_method_normalization() {
+        for std_m in [
+            "GET", "HEAD", "POST", "PUT", "DELETE", "CONNECT", "OPTIONS", "TRACE", "PATCH",
+        ] {
+            let r = Record::decision(
+                "0123456789abcdef0123456789abcdef",
+                Pipeline::Sidecar,
+                "pty-team-a",
+                Some("sess-1"),
+                Some(2),
+                "kiro-krs",
+                std_m,
+                "/v1/test",
+                None,
+            )
+            .unwrap();
+            let v: serde_json::Value = serde_json::from_str(&format!("{{{}}}", r.body)).unwrap();
+            assert_eq!(v["method"], std_m, "method {std_m} must be preserved");
+        }
+        for unknown_m in ["MKCOL", "FOOBAR"] {
+            let r = Record::decision(
+                "0123456789abcdef0123456789abcdef",
+                Pipeline::Sidecar,
+                "pty-team-a",
+                Some("sess-1"),
+                Some(2),
+                "kiro-krs",
+                unknown_m,
+                &format!("/{}", "a".repeat(2000)),
+                Some("AmazonCodeWhispererStreamingService.GenerateAssistantResponse"),
+            )
+            .unwrap();
+            assert_eq!(r.kind, Kind::Decision);
+            let v: serde_json::Value = serde_json::from_str(&format!("{{{}}}", r.body)).unwrap();
+            assert_eq!(v["method"], "other");
+            assert_eq!(v["pipeline"], "sidecar");
+            assert_eq!(v["trunc"], true);
+            assert_eq!(
+                v["aws_target"],
+                "AmazonCodeWhispererStreamingService.GenerateAssistantResponse"
+            );
+        }
     }
 
     #[test]

@@ -61,6 +61,7 @@ pub struct App {
     pub(crate) nonces: Mutex<NonceTable>,
     broker: Arc<dyn Broker>,
     pub(crate) audit: AuditSink,
+    pub(crate) durable: Option<Arc<crate::durable::DurableSink>>,
     client: reqwest::Client,
 }
 
@@ -114,6 +115,7 @@ impl App {
             nonces: Mutex::new(NonceTable::new()),
             broker,
             audit,
+            durable: None,
             client,
         }))
     }
@@ -297,6 +299,9 @@ pub async fn handle(app: Arc<App>, req: Request) -> Response {
     let started = Instant::now();
     let (parts, body) = req.into_parts();
     let mut trail = Trail::new(started, parts.method.as_str());
+    let mut req_id_buf = [0u8; 16];
+    let req_id_ok = getrandom::getrandom(&mut req_id_buf).is_ok();
+    let request_id = format!("{:032x}", u128::from_be_bytes(req_id_buf));
 
     // 1. CONNECT and WebSocket upgrades are refused before anything else is read.
     if parts.method == Method::CONNECT {
@@ -393,6 +398,29 @@ pub async fn handle(app: Arc<App>, req: Request) -> Response {
     ) else {
         return refuse(&app, &trail, Code::PolicyDenied, shape);
     };
+
+    // 6b. Stage 3 durable audit gate: record `decision` before the credential read/swap.
+    if let Some(sink) = app.durable.as_ref() {
+        if !req_id_ok {
+            return refuse(&app, &trail, Code::AuditUnavailable, shape);
+        }
+        let Ok(rec) = crate::durable::record::Record::decision(
+            &request_id,
+            crate::durable::record::Pipeline::Sidecar,
+            &identity.name,
+            Some(&bound.session),
+            Some(bound.generation),
+            &route.name,
+            method,
+            &ap.route_path,
+            trail.aws_target.as_deref(),
+        ) else {
+            return refuse(&app, &trail, Code::AuditUnavailable, shape);
+        };
+        if sink.append_gating(rec).await.is_err() {
+            return refuse(&app, &trail, Code::AuditUnavailable, shape);
+        }
+    }
 
     // 7. Credential read. The value is held only for this request.
     let source = policy

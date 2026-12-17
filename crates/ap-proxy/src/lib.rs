@@ -201,7 +201,6 @@ pub async fn run(opts: Options) -> i32 {
     if cfg.is_passthrough_only() {
         return run_passthrough(&opts, cfg, &text, durable).await;
     }
-    let _durable = durable;
     let listen = cfg.listen.proxy;
     // The store is never created here. A missing file means it was lost or never provisioned,
     // and the proxy must not start over it.
@@ -227,7 +226,7 @@ pub async fn run(opts: Options) -> i32 {
             return 1;
         }
     };
-    let app = match App::new(
+    let mut app = match App::new(
         opts.config.clone(),
         cfg,
         &text,
@@ -243,6 +242,13 @@ pub async fn run(opts: Options) -> i32 {
             return 2;
         }
     };
+    if let Some(sink) = durable {
+        let Some(inner) = Arc::get_mut(&mut app) else {
+            eprintln!("auth-proxy: audit: cannot attach durable sink to shared App");
+            return 2;
+        };
+        inner.durable = Some(sink);
+    }
 
     let agent_listener = match listener::bind_loopback(listen).await {
         Ok(l) => l,

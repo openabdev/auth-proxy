@@ -3794,4 +3794,78 @@ graphql_mutations = ["mergePullRequest"]
         assert_eq!(trunc_ev["ci_state"], "pending");
         assert_ne!(trunc_ev["ci_state"], "success");
     }
+
+    #[test]
+    fn resolve_next_check_runs_url_handles_default_port_and_rejects_foreign_origins() {
+        let cfg = ap_core::config::load(
+            r#"
+version = 1
+[listen]
+proxy = "127.0.0.1:8443"
+[limits]
+max_body_bytes = 65536
+[passthrough]
+public_authority = "gate.example.test"
+[[identity]]
+name = "muse"
+caller_key_sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+[[route]]
+name = "github"
+host = "api.github.com"
+mode = "passthrough"
+dry_run = true
+[[grant]]
+identity = "muse"
+route = "github"
+methods = ["GET"]
+paths = ["/"]
+"#,
+        )
+        .unwrap();
+        let route = &cfg.routes[0];
+        assert_eq!(route.port, 443);
+
+        // Real GitHub Link header omits :443 -> must match route host:443
+        let gh_next =
+            "https://api.github.com/repositories/123456/commits/abc/check-runs?per_page=100&page=2";
+        assert_eq!(
+            super::super::resolve_next_check_runs_url(route, gh_next).as_deref(),
+            Some(gh_next)
+        );
+        // Case-insensitive host matches
+        let gh_upper = "https://API.GITHUB.COM/repositories/123456/commits/abc/check-runs?page=2";
+        assert!(super::super::resolve_next_check_runs_url(route, gh_upper).is_some());
+        // Relative path resolves against route upstream
+        assert_eq!(
+            super::super::resolve_next_check_runs_url(
+                route,
+                "/repos/o/r/commits/abc/check-runs?page=2"
+            )
+            .as_deref(),
+            Some("https://api.github.com:443/repos/o/r/commits/abc/check-runs?page=2")
+        );
+
+        // Foreign host, mismatched port, or http scheme -> rejected (None)
+        assert_eq!(
+            super::super::resolve_next_check_runs_url(
+                route,
+                "https://evil.example.com/repositories/123456/commits/abc/check-runs?page=2"
+            ),
+            None
+        );
+        assert_eq!(
+            super::super::resolve_next_check_runs_url(
+                route,
+                "https://api.github.com:8443/repositories/123456/commits/abc/check-runs?page=2"
+            ),
+            None
+        );
+        assert_eq!(
+            super::super::resolve_next_check_runs_url(
+                route,
+                "http://api.github.com/repositories/123456/commits/abc/check-runs?page=2"
+            ),
+            None
+        );
+    }
 }

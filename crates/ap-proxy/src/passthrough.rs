@@ -1131,7 +1131,6 @@ fn emit_dry_run_would_hold(
                                     _ => None,
                                 };
 
-                                let base_prefix = forward::upstream_url(&route_clone, "");
                                 let mut next_url = Some(forward::upstream_url(
                                     &route_clone,
                                     &format!(
@@ -1202,15 +1201,10 @@ fn emit_dry_run_would_hold(
                                             truncated = true;
                                             break;
                                         }
-                                        // Only follow relative paths or same-origin URLs (never leak
-                                        // Authorization to a different host).
-                                        if raw_next.starts_with('/') {
-                                            next_url = Some(forward::upstream_url(
-                                                &route_clone,
-                                                &raw_next,
-                                            ));
-                                        } else if raw_next.starts_with(&base_prefix) {
-                                            next_url = Some(raw_next);
+                                        if let Some(resolved) =
+                                            resolve_next_check_runs_url(&route_clone, &raw_next)
+                                        {
+                                            next_url = Some(resolved);
                                         } else {
                                             truncated = true;
                                             break;
@@ -1248,4 +1242,26 @@ fn emit_dry_run_would_hold(
         .await;
         app_bg.audit.write_would_hold(&rec);
     });
+}
+
+/// Resolve a pagination `Link: rel="next"` URL only if it is relative or matches the configured
+/// route upstream's exact origin (scheme, case-insensitive host, and effective port via
+/// `port_or_known_default`), preventing `Authorization` leakage to foreign hosts or ports.
+fn resolve_next_check_runs_url(route: &ap_core::config::Route, raw_next: &str) -> Option<String> {
+    if raw_next.starts_with('/') {
+        return Some(forward::upstream_url(route, raw_next));
+    }
+    let base_url = reqwest::Url::parse(&forward::upstream_url(route, "")).ok()?;
+    let next_url = reqwest::Url::parse(raw_next).ok()?;
+    if next_url.scheme().eq_ignore_ascii_case(base_url.scheme())
+        && next_url
+            .host_str()
+            .zip(base_url.host_str())
+            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+        && next_url.port_or_known_default() == base_url.port_or_known_default()
+    {
+        Some(next_url.to_string())
+    } else {
+        None
+    }
 }

@@ -49,6 +49,7 @@ pub(super) struct Request<'a> {
     pub trail: Trail,
     pub parts: http::request::Parts,
     pub body: Body,
+    pub prebuffered_body: Option<Bytes>,
     pub pt: &'a Passthrough,
     pub route: &'a Route,
     /// The policy generation `route` came from.
@@ -474,6 +475,7 @@ pub(super) async fn run(r: Request<'_>) -> Result<Response<Body>, ConnAbort> {
         trail,
         parts,
         body,
+        prebuffered_body,
         pt,
         route,
         generation,
@@ -498,14 +500,22 @@ pub(super) async fn run(r: Request<'_>) -> Result<Response<Body>, ConnAbort> {
         return Ok(refuse_unread(&app, &trail, Code::BodyTooLarge, body, &drain).await);
     }
 
-    // 4. Read the body into memory.
-    let bytes = match forward::buffer_body(body, cap, Duration::from_secs(pt.body_read_secs)).await
-    {
-        Ok(b) => b,
-        Err(BufferError::Overflow) => return Ok(refuse(&app, &trail, Code::BodyTooLarge)),
-        Err(BufferError::Stalled | BufferError::Read) => {
-            return Ok(refuse(&app, &trail, Code::BodyReadTimeout))
+    // 4. Read the body into memory (or reuse prebuffered bytes from body-predicate evaluation).
+    let bytes = match prebuffered_body {
+        Some(b) => {
+            if (b.len() as u64) > cap {
+                return Ok(refuse(&app, &trail, Code::BodyTooLarge));
+            }
+            b
         }
+        None => match forward::buffer_body(body, cap, Duration::from_secs(pt.body_read_secs)).await
+        {
+            Ok(b) => b,
+            Err(BufferError::Overflow) => return Ok(refuse(&app, &trail, Code::BodyTooLarge)),
+            Err(BufferError::Stalled | BufferError::Read) => {
+                return Ok(refuse(&app, &trail, Code::BodyReadTimeout))
+            }
+        },
     };
 
     // 5. The complete outbound request, as it will be sent. The entry names exactly these bytes.

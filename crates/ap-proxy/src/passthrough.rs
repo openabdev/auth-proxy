@@ -250,7 +250,13 @@ pub(crate) fn still_held(snap: &Snapshot, identity: &str, req: &hold::HeldReques
     snap.route(&req.route)
         .is_some_and(|r| hold::Upstream::from_route(r) == req.upstream)
         && matches!(
-            snap.evaluate_verdict(identity, &req.route, &req.method, &req.path),
+            snap.evaluate_verdict_with_body(
+                identity,
+                &req.route,
+                &req.method,
+                &req.path,
+                Some(&req.body),
+            ),
             Ok(Verdict::Hold)
         )
 }
@@ -787,21 +793,63 @@ pub async fn handle(app: Arc<PtApp>, req: Request<Body>) -> Result<Response<Body
     }
 
     // 8. Grant. Everything not granted is 423 no_grant. A hold grant sends the request down the
-    // hold path.
-    let verdict =
+    // hold path. Body buffering is triggered ONLY when a matching grant declares body
+    // predicates or GraphQL mutation rules; all other requests preserve zero-copy streaming.
+    let mut prebuffered_body: Option<bytes::Bytes> = None;
+    let mut body = body;
+    let verdict = if policy.snap.needs_body_inspection(
+        &identity_name,
+        &route.name,
+        parts.method.as_str(),
+        &rel,
+    ) {
+        if declared.is_some_and(|n| n > max_body) {
+            return Ok(refuse_unread(&app, &trail, Code::BodyTooLarge, body, &drain).await);
+        }
+        let bytes = match forward::buffer_body(
+            body,
+            max_body,
+            Duration::from_secs(pt.body_read_secs),
+        )
+        .await
+        {
+            Ok(b) => b,
+            Err(forward::BufferError::Overflow) => {
+                return Ok(refuse(&app, &trail, Code::BodyTooLarge));
+            }
+            Err(forward::BufferError::Stalled | forward::BufferError::Read) => {
+                return Ok(refuse(&app, &trail, Code::BodyReadTimeout));
+            }
+        };
+        body = Body::empty();
+        let v = match policy.snap.evaluate_verdict_with_body(
+            &identity_name,
+            &route.name,
+            parts.method.as_str(),
+            &rel,
+            Some(&bytes),
+        ) {
+            Ok(v) => v,
+            Err(_) => return Ok(refuse(&app, &trail, Code::NoGrant)),
+        };
+        prebuffered_body = Some(bytes);
+        v
+    } else {
         match policy
             .snap
             .evaluate_verdict(&identity_name, &route.name, parts.method.as_str(), &rel)
         {
             Ok(v) => v,
             Err(_) => return Ok(refuse_unread(&app, &trail, Code::NoGrant, body, &drain).await),
-        };
+        }
+    };
     if verdict == Verdict::Hold {
         return hold_path::run(hold_path::Request {
             app,
             trail,
             parts,
             body,
+            prebuffered_body,
             pt,
             route,
             generation: policy.generation,
@@ -832,7 +880,11 @@ pub async fn handle(app: Arc<PtApp>, req: Request<Body>) -> Result<Response<Body
         .client
         .request(parts.method.clone(), url)
         .headers(headers);
-    if has_body {
+    if let Some(bytes) = prebuffered_body {
+        if has_body || !bytes.is_empty() {
+            builder = builder.body(bytes);
+        }
+    } else if has_body {
         builder = builder.body(forward::guarded_body(
             body,
             max_body,

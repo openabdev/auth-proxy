@@ -200,26 +200,39 @@ impl Snapshot {
             Some(g) if !g.is_empty() => g,
             _ => return Err(Code::PolicyEmpty),
         };
-        // A raw `;` path parameter on any classified or held path fails canonicalization and
-        // therefore fails closed to Hold, preventing an exact-path conditional hold from being
-        // bypassed while a broader allow prefix still matches. Non-classified paths are unaffected.
-        if let Some(stripped) = crate::canon::strip_path_params(path) {
-            let hits_classified_or_hold = grants.iter().any(|g| {
-                g.route == route
-                    && g.methods.iter().any(|m| m == method)
-                    && (g.decision == Decision::Hold
-                        || !g.body_predicates.is_empty()
-                        || !g.graphql_mutations.is_empty())
-                    && (g.paths.iter().any(|p| stripped.starts_with(p.as_str()))
-                        || g.path_patterns
-                            .iter()
-                            .any(|p| pattern_matches(p, &stripped))
-                        || g.paths.iter().any(|p| path.starts_with(p.as_str()))
-                        || g.path_patterns.iter().any(|p| pattern_matches(p, path)))
-            });
-            if hits_classified_or_hold {
-                return Ok(Verdict::Hold);
+        // Canonicalize `path` through upstream-equivalent transformations (percent-decode,
+        // `;...` path-parameter stripping, trailing-slash normalization) before hold/classification
+        // matching. Ambiguous encodings or param/encoded variants of a classified/hold candidate
+        // fail closed to Hold; non-classified paths and plain trailing-slash `hold_shadow` remain
+        // unaffected.
+        let is_classified_or_hold = |g: &Grant| {
+            g.route == route
+                && g.methods.iter().any(|m| m == method)
+                && (g.decision == Decision::Hold
+                    || !g.body_predicates.is_empty()
+                    || !g.graphql_mutations.is_empty())
+        };
+        match crate::canon::canonicalize_for_classified_match(path) {
+            None => {
+                if grants.iter().any(is_classified_or_hold) {
+                    return Ok(Verdict::Hold);
+                }
             }
+            Some(c) if c.had_param_or_encoding => {
+                let hits_classified_or_hold = grants.iter().any(|g| {
+                    is_classified_or_hold(g)
+                        && (g.paths.iter().any(|p| c.canonical.starts_with(p.as_str()))
+                            || g.path_patterns
+                                .iter()
+                                .any(|p| pattern_matches(p, &c.canonical))
+                            || g.paths.iter().any(|p| path.starts_with(p.as_str()))
+                            || g.path_patterns.iter().any(|p| pattern_matches(p, path)))
+                });
+                if hits_classified_or_hold {
+                    return Ok(Verdict::Hold);
+                }
+            }
+            Some(_) => {}
         }
         let mut verdict = None;
         // The trailing-slash spelling of a held resource is the same resource. A hold pattern
@@ -1526,17 +1539,70 @@ graphql_mutations = ["mergePullRequest"]
             Ok(Verdict::Hold)
         );
 
-        // Non-classified paths with `;` are unaffected
-        assert_eq!(
-            snap.evaluate_verdict_with_body(
-                "muse",
-                "github",
-                "GET",
-                "/repos/o/r/issues/1;v=2",
-                None
-            ),
-            Ok(Verdict::Allow)
-        );
+        // Encoded `;` (`%3b`, `%3B`), double-encoded `%253b`, and trailing-slash + param combos
+        // on GraphQL and REST classified/held paths all fail closed to Hold.
+        for variant in [
+            "/graphql%3bv=1",
+            "/graphql%3Bv=1",
+            "/graphql;v=1/",
+            "/graphql%3bv=1/",
+            "/graphql%253bv=1",
+        ] {
+            assert_eq!(
+                snap.evaluate_verdict_with_body(
+                    "muse",
+                    "github",
+                    "POST",
+                    variant,
+                    Some(br#"{"query":"query { viewer { login } }"}"#),
+                ),
+                Ok(Verdict::Hold),
+                "GraphQL variant {variant} must fail closed to Hold"
+            );
+        }
+        for variant in [
+            "/repos/o/r/issues/1%3bv=2",
+            "/repos/o/r/issues/1%3Bv=2",
+            "/repos/o/r/issues/1;v=2/",
+            "/repos/o/r/issues/1%3bv=2/",
+            "/repos/o/r/issues/1%253bv=2",
+        ] {
+            assert_eq!(
+                snap.evaluate_verdict_with_body(
+                    "muse",
+                    "github",
+                    "PATCH",
+                    variant,
+                    Some(br#"{"state":"open"}"#),
+                ),
+                Ok(Verdict::Hold),
+                "REST variant {variant} must fail closed to Hold"
+            );
+        }
+        for variant in [
+            "/repos/o/r/pulls/1/merge%3bx=1",
+            "/repos/o/r/pulls/1/merge%3Bx=1",
+            "/repos/o/r/pulls/1/merge;x=1/",
+        ] {
+            assert_eq!(
+                snap.evaluate_verdict_with_body("muse", "github", "PUT", variant, None),
+                Ok(Verdict::Hold),
+                "REST merge variant {variant} must fail closed to Hold"
+            );
+        }
+
+        // Non-classified paths with `;` or `%3b` are unaffected
+        for non_classified_get in [
+            "/repos/o/r/issues/1;v=2",
+            "/repos/o/r/issues/1%3bv=2",
+            "/repos/o/r/issues/1;v=2/",
+        ] {
+            assert_eq!(
+                snap.evaluate_verdict_with_body("muse", "github", "GET", non_classified_get, None),
+                Ok(Verdict::Allow),
+                "non-classified GET {non_classified_get} must remain Allow"
+            );
+        }
         assert_eq!(
             snap.evaluate_verdict_with_body("muse", "github", "POST", "/other/x;y=1", None),
             Ok(Verdict::Allow)

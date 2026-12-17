@@ -127,27 +127,89 @@ pub fn path_ambiguous_passthrough(p: &str) -> bool {
     path_ambiguous_with(p, true)
 }
 
-/// Strip `;...` path parameters from each `/`-separated segment of `p`.
+/// Result of upstream-equivalent canonicalization for classified/hold path matching.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CanonicalClassified {
+    /// Path after percent-decoding (up to `MAX_DECODE_LAYERS`), stripping `;...` path parameters
+    /// from each segment, and normalizing any trailing `/` (for paths longer than `"/"`).
+    pub canonical: String,
+    /// True when `p` contained a raw or percent-encoded `;` or any percent-encoding that decoded.
+    pub had_param_or_encoding: bool,
+}
+
+/// Canonicalize `p` through upstream-equivalent transformations (percent-decode up to
+/// `MAX_DECODE_LAYERS`, strip `;...` path parameters per segment, and strip trailing `/`).
 ///
-/// Returns `None` when `p` contains no raw `;`, avoiding allocation on the common path.
-/// Used by classified/hold policy evaluation so a path-parameter spelling variant
-/// (`/graphql;x=1`) cannot evade an exact-path conditional hold while still matching
-/// a broader allow prefix.
-pub fn strip_path_params(p: &str) -> Option<String> {
-    if !p.contains(';') {
+/// Returns `Err(())` when percent-decoding is ambiguous (`%u` escape, invalid UTF-8, or still
+/// decodable after `MAX_DECODE_LAYERS` layers).
+pub fn canonicalize_for_classified_match(p: &str) -> Option<CanonicalClassified> {
+    let mut cur = p.as_bytes().to_vec();
+    let mut any_decode = false;
+    for _ in 0..MAX_DECODE_LAYERS {
+        let mut out = Vec::with_capacity(cur.len());
+        let mut decoded = false;
+        let mut i = 0;
+        while i < cur.len() {
+            if cur[i] == b'%' {
+                if cur
+                    .get(i + 1)
+                    .is_some_and(|c| c.eq_ignore_ascii_case(&b'u'))
+                    && cur.len() >= i + 6
+                    && cur[i + 2..i + 6].iter().all(u8::is_ascii_hexdigit)
+                {
+                    return None;
+                }
+                if let Some(b) = hex_pair(&cur, i) {
+                    out.push(b);
+                    decoded = true;
+                    any_decode = true;
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(cur[i]);
+            i += 1;
+        }
+        if !decoded {
+            break;
+        }
+        if std::str::from_utf8(&out).is_err() {
+            return None;
+        }
+        cur = out;
+    }
+    if (0..cur.len()).any(|i| cur[i] == b'%' && hex_pair(&cur, i).is_some()) {
         return None;
     }
-    let mut out = String::with_capacity(p.len());
-    for (i, seg) in p.split('/').enumerate() {
+    let decoded_str = std::str::from_utf8(&cur).ok()?;
+    let mut stripped = String::with_capacity(decoded_str.len());
+    let mut had_param = false;
+    for (i, seg) in decoded_str.split('/').enumerate() {
         if i > 0 {
-            out.push('/');
+            stripped.push('/');
         }
         match seg.split_once(';') {
-            Some((base, _)) => out.push_str(base),
-            None => out.push_str(seg),
+            Some((base, _)) => {
+                had_param = true;
+                stripped.push_str(base);
+            }
+            None => stripped.push_str(seg),
         }
     }
-    Some(out)
+    let canonical = if stripped.len() > 1 && stripped.ends_with('/') {
+        let trimmed = stripped.trim_end_matches('/');
+        if trimmed.is_empty() && p.starts_with('/') {
+            "/".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    } else {
+        stripped
+    };
+    Some(CanonicalClassified {
+        canonical,
+        had_param_or_encoding: any_decode || had_param,
+    })
 }
 
 fn path_ambiguous_with(p: &str, refuse_unreserved: bool) -> bool {

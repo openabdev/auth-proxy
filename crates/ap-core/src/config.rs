@@ -318,8 +318,6 @@ pub struct Audit {
     /// Absolute directory that holds the segments. Required for `sink = "file"`.
     pub dir: Option<String>,
     pub fsync: Option<AuditFsync>,
-    pub group_commit_max_ms: u64,
-    pub max_segment_bytes: u64,
     pub write_timeout_ms: u64,
     pub retry_ms: u64,
     pub channel_capacity: usize,
@@ -335,8 +333,6 @@ impl Default for Audit {
             sink: AuditSinkKind::Stdout,
             dir: None,
             fsync: None,
-            group_commit_max_ms: 5,
-            max_segment_bytes: 67_108_864,
             write_timeout_ms: 2000,
             retry_ms: 250,
             channel_capacity: 1024,
@@ -383,14 +379,6 @@ best_effort writes to stdout",
         return Err(invalid(
             "audit: mode = \"fail_closed\" needs fsync = \"per_record\"",
         ));
-    }
-    if a.group_commit_max_ms == 0 || a.group_commit_max_ms > 1000 {
-        return Err(invalid(
-            "audit: group_commit_max_ms must be between 1 and 1000",
-        ));
-    }
-    if a.max_segment_bytes < 1024 {
-        return Err(invalid("audit: max_segment_bytes must be at least 1024"));
     }
     for (name, zero) in [
         ("write_timeout_ms", a.write_timeout_ms == 0),
@@ -1598,18 +1586,16 @@ allow = ["github.com:443"]
             expect_invalid(&fc(&format!("{key} = 0\n")), key);
         }
         expect_invalid(&fc("channel_capacity = 1\n"), "channel_capacity");
-        expect_invalid(&fc("group_commit_max_ms = 0\n"), "group_commit_max_ms");
-        expect_invalid(&fc("group_commit_max_ms = 1001\n"), "group_commit_max_ms");
-        assert!(load(&fc("group_commit_max_ms = 1\n")).is_ok());
-        assert!(load(&fc("group_commit_max_ms = 1000\n")).is_ok());
-        expect_invalid(&fc("max_segment_bytes = 0\n"), "max_segment_bytes");
-        expect_invalid(&fc("max_segment_bytes = 1023\n"), "max_segment_bytes");
-        assert!(load(&fc("max_segment_bytes = 1024\n")).is_ok());
     }
 
     #[test]
     fn later_stage_and_unknown_keys_are_rejected() {
-        for key in ["heartbeat_secs = 30", "bogus = 1"] {
+        for key in [
+            "group_commit_max_ms = 5",
+            "max_segment_bytes = 1048576",
+            "heartbeat_secs = 30",
+            "bogus = 1",
+        ] {
             expect_parse_error(&fc(&format!("{key}\n")));
         }
         expect_parse_error(&fc("mode = \"fail_closed\"\n"));

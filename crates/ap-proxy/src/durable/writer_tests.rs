@@ -29,14 +29,14 @@ pub(super) fn params() -> Params {
 
 #[test]
 fn params_from_config_maps_audit_fields() {
-    let mut audit = ap_core::config::Audit::default();
-    audit.fsync = Some(ap_core::config::AuditFsync::GroupCommit);
-    audit.group_commit_max_ms = 25;
-    audit.max_segment_bytes = 2048;
+    let audit = ap_core::config::Audit {
+        fsync: Some(ap_core::config::AuditFsync::GroupCommit),
+        ..Default::default()
+    };
     let p = Params::from_config(&audit);
     assert!(p.group_commit);
-    assert_eq!(p.group_commit_max_ms, 25);
-    assert_eq!(p.max_segment_bytes, 2048);
+    assert_eq!(p.group_commit_max_ms, 5);
+    assert_eq!(p.max_segment_bytes, 67_108_864);
 }
 
 pub(super) fn quiet() -> Notice {

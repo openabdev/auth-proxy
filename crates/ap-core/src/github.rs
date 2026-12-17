@@ -3,7 +3,11 @@
 //! Uses structural path parsing for REST endpoints and `graphql_parser` AST inspection for
 //! GraphQL mutations (matching Phase 1 classification without string-matching bypasses).
 
-use graphql_parser::query::{parse_query, Definition, OperationDefinition, Selection};
+use graphql_parser::query::{
+    parse_query, Definition, FragmentDefinition, OperationDefinition, Selection, SelectionSet,
+    Value as GqlValue,
+};
+use std::collections::{HashMap, HashSet};
 
 /// Classified GitHub action metadata extracted from a request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -11,10 +15,11 @@ pub struct GitHubAction {
     pub action_class: String,
     pub org_repo: Option<String>,
     pub pr_number: Option<u64>,
+    pub pull_request_id: Option<String>,
 }
 
-/// Classify a GitHub API request into an action class, optional `owner/repo`, and optional PR
-/// number.
+/// Classify a GitHub API request into an action class, optional `owner/repo`, optional PR number,
+/// and optional GraphQL `pullRequestId` node ID.
 pub fn classify_request(method: &str, path: &str, body: Option<&[u8]>) -> GitHubAction {
     let clean_path = path.split(['?', '#']).next().unwrap_or("");
     let segs: Vec<&str> = clean_path.split('/').skip(1).collect();
@@ -45,6 +50,7 @@ pub fn classify_request(method: &str, path: &str, body: Option<&[u8]>) -> GitHub
                 action_class: "github.pull_request.merge".to_string(),
                 org_repo,
                 pr_number: Some(pr_num),
+                pull_request_id: None,
             };
         }
     }
@@ -56,13 +62,17 @@ pub fn classify_request(method: &str, path: &str, body: Option<&[u8]>) -> GitHub
         None
     };
 
-    // If a body was inspected and could not be parsed as valid JSON, tag as classification_error.
+    // Non-empty REST body that fails JSON parsing is flagged as classification_error;
+    // empty REST bodies (e.g. DELETE /repos/o/r/git/refs/... or bodyless PUT) classify by path.
     if let Some(bytes) = body {
-        if serde_json::from_slice::<serde_json::Value>(bytes).is_err() {
+        if !bytes.iter().all(|b| b.is_ascii_whitespace())
+            && serde_json::from_slice::<serde_json::Value>(bytes).is_err()
+        {
             return GitHubAction {
                 action_class: "github.classification_error".to_string(),
                 org_repo,
                 pr_number,
+                pull_request_id: None,
             };
         }
     }
@@ -78,6 +88,7 @@ pub fn classify_request(method: &str, path: &str, body: Option<&[u8]>) -> GitHub
         action_class: action_class.to_string(),
         org_repo,
         pr_number,
+        pull_request_id: None,
     }
 }
 
@@ -89,89 +100,164 @@ fn parse_pr_number(seg: &str) -> Option<u64> {
     }
 }
 
+fn err_action() -> GitHubAction {
+    GitHubAction {
+        action_class: "github.classification_error".to_string(),
+        org_repo: None,
+        pr_number: None,
+        pull_request_id: None,
+    }
+}
+
+fn operation_name_of<'a>(op: &'a OperationDefinition<'a, &'a str>) -> Option<&'a str> {
+    match op {
+        OperationDefinition::Query(q) => q.name,
+        OperationDefinition::Mutation(m) => m.name,
+        OperationDefinition::Subscription(s) => s.name,
+        OperationDefinition::SelectionSet(_) => None,
+    }
+}
+
+type GqlArg<'a> = (&'a str, GqlValue<'a, &'a str>);
+type FieldWithArgs<'a> = (&'a str, &'a [GqlArg<'a>]);
+
+fn expand_selection_set<'a>(
+    set: &'a SelectionSet<'a, &'a str>,
+    fragments: &HashMap<&'a str, &'a FragmentDefinition<'a, &'a str>>,
+    visited: &mut HashSet<&'a str>,
+    out: &mut Vec<FieldWithArgs<'a>>,
+) -> Result<(), ()> {
+    for sel in &set.items {
+        match sel {
+            Selection::Field(f) => out.push((f.name, &f.arguments)),
+            Selection::InlineFragment(inline) => {
+                expand_selection_set(&inline.selection_set, fragments, visited, out)?;
+            }
+            Selection::FragmentSpread(spread) => {
+                if !visited.insert(spread.fragment_name) {
+                    return Err(());
+                }
+                let frag = fragments.get(spread.fragment_name).ok_or(())?;
+                expand_selection_set(&frag.selection_set, fragments, visited, out)?;
+                visited.remove(spread.fragment_name);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn extract_pull_request_id<'a>(
+    args: &[(&'a str, GqlValue<'a, &'a str>)],
+    variables: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> Option<String> {
+    let (_, input_val) = args.iter().find(|(k, _)| *k == "input")?;
+    match input_val {
+        GqlValue::Object(map) => match map.get("pullRequestId")? {
+            GqlValue::String(s) => Some(s.clone()),
+            GqlValue::Variable(var) => variables?
+                .get(*var)
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            _ => None,
+        },
+        GqlValue::Variable(var) => variables?
+            .get(*var)
+            .and_then(|v| v.get("pullRequestId"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        _ => None,
+    }
+}
+
 fn classify_graphql_request(body: Option<&[u8]>) -> GitHubAction {
     let Some(bytes) = body else {
-        return GitHubAction {
-            action_class: "github.classification_error".to_string(),
-            org_repo: None,
-            pr_number: None,
-        };
+        return err_action();
     };
     let Ok(val) = serde_json::from_slice::<serde_json::Value>(bytes) else {
-        return GitHubAction {
-            action_class: "github.classification_error".to_string(),
-            org_repo: None,
-            pr_number: None,
-        };
+        return err_action();
     };
     let Some(query_str) = val.get("query").and_then(|q| q.as_str()) else {
-        return GitHubAction {
-            action_class: "github.classification_error".to_string(),
-            org_repo: None,
-            pr_number: None,
-        };
+        return err_action();
     };
+    let op_name = val.get("operationName").and_then(|v| v.as_str());
+    let variables = val.get("variables").and_then(|v| v.as_object());
+
     let Ok(doc) = parse_query::<&str>(query_str) else {
-        return GitHubAction {
-            action_class: "github.classification_error".to_string(),
-            org_repo: None,
-            pr_number: None,
-        };
+        return err_action();
     };
-    let mut ops = doc.definitions.iter().filter_map(|d| match d {
-        Definition::Operation(op) => Some(op),
-        Definition::Fragment(_) => None,
-    });
-    let Some(op) = ops.next() else {
-        return GitHubAction {
-            action_class: "github.classification_error".to_string(),
-            org_repo: None,
-            pr_number: None,
-        };
-    };
-    if ops.next().is_some() {
-        return GitHubAction {
-            action_class: "github.classification_error".to_string(),
-            org_repo: None,
-            pr_number: None,
-        };
+    let mut ops = Vec::new();
+    let mut fragments = HashMap::new();
+    for def in &doc.definitions {
+        match def {
+            Definition::Operation(op) => ops.push(op),
+            Definition::Fragment(frag) => {
+                fragments.insert(frag.name, frag);
+            }
+        }
     }
+    if ops.is_empty() {
+        return err_action();
+    }
+
+    let op = if ops.len() == 1 {
+        let single = ops[0];
+        if let Some(requested) = op_name {
+            if let Some(actual) = operation_name_of(single) {
+                if actual != requested {
+                    return err_action();
+                }
+            }
+        }
+        single
+    } else {
+        let Some(requested) = op_name else {
+            return err_action();
+        };
+        let mut matched = ops
+            .into_iter()
+            .filter(|o| operation_name_of(o) == Some(requested));
+        let Some(first) = matched.next() else {
+            return err_action();
+        };
+        if matched.next().is_some() {
+            return err_action();
+        }
+        first
+    };
+
     match op {
         OperationDefinition::Mutation(m) => {
             let mut fields = Vec::new();
-            for sel in &m.selection_set.items {
-                match sel {
-                    Selection::Field(f) => fields.push(f.name),
-                    Selection::FragmentSpread(_) | Selection::InlineFragment(_) => {
-                        return GitHubAction {
-                            action_class: "github.classification_error".to_string(),
-                            org_repo: None,
-                            pr_number: None,
-                        };
-                    }
-                }
+            let mut visited = HashSet::new();
+            if expand_selection_set(&m.selection_set, &fragments, &mut visited, &mut fields)
+                .is_err()
+            {
+                return err_action();
             }
-            let action_class = if fields.contains(&"mergePullRequest") {
-                "github.pull_request.merge".to_string()
+            if let Some((_, args)) = fields.iter().find(|(name, _)| *name == "mergePullRequest") {
+                let pull_request_id = extract_pull_request_id(args, variables);
+                GitHubAction {
+                    action_class: "github.pull_request.merge".to_string(),
+                    org_repo: None,
+                    pr_number: None,
+                    pull_request_id,
+                }
             } else {
-                "github.graphql.mutation".to_string()
-            };
-            GitHubAction {
-                action_class,
-                org_repo: None,
-                pr_number: None,
+                GitHubAction {
+                    action_class: "github.graphql.mutation".to_string(),
+                    org_repo: None,
+                    pr_number: None,
+                    pull_request_id: None,
+                }
             }
         }
         OperationDefinition::Query(_) | OperationDefinition::SelectionSet(_) => GitHubAction {
             action_class: "github.graphql.query".to_string(),
             org_repo: None,
             pr_number: None,
+            pull_request_id: None,
         },
-        OperationDefinition::Subscription(_) => GitHubAction {
-            action_class: "github.classification_error".to_string(),
-            org_repo: None,
-            pr_number: None,
-        },
+        OperationDefinition::Subscription(_) => err_action(),
     }
 }
 
@@ -180,7 +266,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rest_merge_classification_and_structural_guards() {
+    fn rest_merge_classification_and_empty_body_handling() {
         assert_eq!(
             classify_request(
                 "PUT",
@@ -191,7 +277,13 @@ mod tests {
                 action_class: "github.pull_request.merge".into(),
                 org_repo: Some("openabdev/openab-sentinel".into()),
                 pr_number: Some(42),
+                pull_request_id: None,
             }
+        );
+        // Empty REST body on DELETE or PATCH classifies by path, not classification_error
+        assert_eq!(
+            classify_request("DELETE", "/repos/o/r/git/refs/heads/main", Some(b"")).action_class,
+            "github.git_ref.delete"
         );
         // Trailing slash or extra segment or non-numeric PR is not classified as REST merge
         assert_ne!(
@@ -209,13 +301,36 @@ mod tests {
     }
 
     #[test]
-    fn graphql_merge_classification_uses_ast_not_string_match() {
-        // Aliased mergePullRequest with misleading operationName
-        let aliased = br#"{"operationName":"GetViewer","query":"mutation GetViewer { harmless: mergePullRequest(input: {pullRequestId: \"PR_1\"}) { clientMutationId } }"}"#;
+    fn graphql_merge_classification_extracts_id_and_handles_multi_op_and_fragments() {
+        // Inline pullRequestId
+        let inline = br#"{"operationName":"GetViewer","query":"mutation GetViewer { harmless: mergePullRequest(input: {pullRequestId: \"PR_1\"}) { clientMutationId } }"}"#;
+        let res = classify_request("POST", "/graphql", Some(inline));
+        assert_eq!(res.action_class, "github.pull_request.merge");
+        assert_eq!(res.pull_request_id.as_deref(), Some("PR_1"));
+
+        // Variable pullRequestId
+        let var_id = br#"{"query":"mutation M($id: ID!) { mergePullRequest(input: {pullRequestId: $id}) { clientMutationId } }","variables":{"id":"PR_var_2"}}"#;
+        let res = classify_request("POST", "/graphql", Some(var_id));
+        assert_eq!(res.action_class, "github.pull_request.merge");
+        assert_eq!(res.pull_request_id.as_deref(), Some("PR_var_2"));
+
+        // Multi-operation document selected by operationName
+        let multi = br#"{"operationName":"DoMerge","query":"query Q { viewer { login } } mutation DoMerge($input: MergePullRequestInput!) { mergePullRequest(input: $input) { clientMutationId } }","variables":{"input":{"pullRequestId":"PR_multi_3"}}}"#;
+        let res = classify_request("POST", "/graphql", Some(multi));
+        assert_eq!(res.action_class, "github.pull_request.merge");
+        assert_eq!(res.pull_request_id.as_deref(), Some("PR_multi_3"));
+
+        let multi_q = br#"{"operationName":"Q","query":"query Q { viewer { login } } mutation DoMerge { mergePullRequest(input: {pullRequestId: \"PR_x\"}) { clientMutationId } }"}"#;
         assert_eq!(
-            classify_request("POST", "/graphql", Some(aliased)).action_class,
-            "github.pull_request.merge"
+            classify_request("POST", "/graphql", Some(multi_q)).action_class,
+            "github.graphql.query"
         );
+
+        // Fragment spread inside mutation selection set
+        let frag = br#"{"query":"mutation { ...MergeFields } fragment MergeFields on Mutation { mergePullRequest(input: {pullRequestId: \"PR_frag_4\"}) { clientMutationId } }"}"#;
+        let res = classify_request("POST", "/graphql", Some(frag));
+        assert_eq!(res.action_class, "github.pull_request.merge");
+        assert_eq!(res.pull_request_id.as_deref(), Some("PR_frag_4"));
 
         // String literal mentioning mergePullRequest in a query is NOT a merge
         let query_with_string =

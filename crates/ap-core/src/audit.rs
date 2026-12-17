@@ -128,6 +128,8 @@ pub struct WouldHoldRec {
     pub pr_title: Option<String>,
     pub pr_author: Option<String>,
     pub ci_state: Option<String>,
+    /// Explicit enrichment outcome: `"resolved"`, `"partial"`, `"unresolved"`, or `"not_applicable"`.
+    pub enrichment_status: Option<String>,
 }
 
 impl WouldHoldRec {

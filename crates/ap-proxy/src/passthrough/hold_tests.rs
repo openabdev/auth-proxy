@@ -149,8 +149,21 @@ async fn serve(
             .iter()
             .map(|(n, v)| (n.as_str().to_string(), v.as_bytes().to_vec()))
             .collect(),
-        body,
+        body: body.clone(),
     });
+    if parts.method == hyper::Method::POST
+        && parts.uri.path() == "/graphql"
+        && body.windows(13).any(|w| w == b"PR_enrich_123")
+        && body.windows(4).any(|w| w == b"node")
+    {
+        return Ok(hyper::Response::builder()
+            .status(200)
+            .header("content-type", "application/json")
+            .body(full(
+                r#"{"data":{"node":{"number":42,"title":"GraphQL Merge PR","author":{"login":"pahud"},"repository":{"nameWithOwner":"enrich-org/enrich-repo"},"commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"SUCCESS"}}}]}}}}"#,
+            ))
+            .unwrap());
+    }
     if parts.method == hyper::Method::GET
         && parts.uri.path() == "/repos/enrich-org/enrich-repo/pulls/7"
     {
@@ -3547,6 +3560,7 @@ graphql_mutations = ["mergePullRequest"]
         assert_eq!(ev["pr_title"], "Ship Phase 2");
         assert_eq!(ev["pr_author"], "pahud");
         assert_eq!(ev["ci_state"], "success");
+        assert_eq!(ev["enrichment_status"], "resolved");
 
         // Credentials / auth headers never reach any audit record
         let audit_text = String::from_utf8_lossy(&f.audit.lock().unwrap()).into_owned();
@@ -3573,6 +3587,7 @@ graphql_mutations = ["mergePullRequest"]
         assert!(ev["pr_title"].is_null());
         assert!(ev["pr_author"].is_null());
         assert!(ev["ci_state"].is_null());
+        assert_eq!(ev["enrichment_status"], "unresolved");
     }
 
     #[tokio::test]
@@ -3588,18 +3603,29 @@ graphql_mutations = ["mergePullRequest"]
         let (p, _) = f.send(req_q).await.unwrap();
         assert_eq!(p.status.as_u16(), 200);
 
-        // 2. GraphQL mergePullRequest -> forwarded, 1 would_hold
-        let req_m = f
+        // 2. GraphQL mergePullRequest with pullRequestId -> forwarded + node(id:) enriched
+        let req_m_enriched = f
+            .builder(&f.key, "POST", "/discord/graphql")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"operationName":"GetViewer","query":"mutation GetViewer { mergePullRequest(input: {pullRequestId: \"PR_enrich_123\"}) { clientMutationId } }"}"#,
+            ))
+            .unwrap();
+        let (p, _) = f.send(req_m_enriched).await.unwrap();
+        assert_eq!(p.status.as_u16(), 200);
+
+        // 3. GraphQL mergePullRequest without pullRequestId -> forwarded + explicit unresolved
+        let req_m_unresolved = f
             .builder(&f.key, "POST", "/discord/graphql")
             .header("content-type", "application/json")
             .body(Body::from(
                 r#"{"operationName":"GetViewer","query":"mutation GetViewer { mergePullRequest(input: {}) { clientMutationId } }"}"#,
             ))
             .unwrap();
-        let (p, _) = f.send(req_m).await.unwrap();
+        let (p, _) = f.send(req_m_unresolved).await.unwrap();
         assert_eq!(p.status.as_u16(), 200);
 
-        // 3. Malformed GraphQL -> forwarded under dry_run, 1 would_hold with classification_error
+        // 4. Malformed GraphQL -> forwarded under dry_run, would_hold with classification_error
         let req_err = f
             .builder(&f.key, "POST", "/discord/graphql")
             .header("content-type", "application/json")
@@ -3608,10 +3634,30 @@ graphql_mutations = ["mergePullRequest"]
         let (p, _) = f.send(req_err).await.unwrap();
         assert_eq!(p.status.as_u16(), 200);
 
-        let events = wait_for_would_hold_lines(&f, 2).await;
-        assert_eq!(events.len(), 2);
-        assert_eq!(events[0]["action_class"], "github.pull_request.merge");
-        assert_eq!(events[1]["action_class"], "github.classification_error");
+        let events = wait_for_would_hold_lines(&f, 3).await;
+        assert_eq!(events.len(), 3);
+        let enriched = events
+            .iter()
+            .find(|e| e["enrichment_status"] == "resolved")
+            .expect("enriched GraphQL would_hold");
+        assert_eq!(enriched["action_class"], "github.pull_request.merge");
+        assert_eq!(enriched["org_repo"], "enrich-org/enrich-repo");
+        assert_eq!(enriched["pr_number"], 42);
+        assert_eq!(enriched["pr_title"], "GraphQL Merge PR");
+        assert_eq!(enriched["pr_author"], "pahud");
+        assert_eq!(enriched["ci_state"], "SUCCESS");
+
+        let unresolved = events
+            .iter()
+            .find(|e| e["enrichment_status"] == "unresolved")
+            .expect("unresolved GraphQL would_hold");
+        assert_eq!(unresolved["action_class"], "github.pull_request.merge");
+
+        let err_ev = events
+            .iter()
+            .find(|e| e["action_class"] == "github.classification_error")
+            .expect("classification_error would_hold");
+        assert_eq!(err_ev["enrichment_status"], "not_applicable");
     }
 
     #[tokio::test]

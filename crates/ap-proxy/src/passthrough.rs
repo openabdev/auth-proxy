@@ -951,9 +951,15 @@ pub async fn handle(app: Arc<PtApp>, req: Request<Body>) -> Result<Response<Body
 }
 
 /// Emit a dry-run `would_hold` audit event without blocking, delay-failing, or mutating the
-/// forwarded request. When `org_repo` and `pr_number` are known, best-effort PR metadata
-/// enrichment runs in a background task with a short timeout and degrades to a sparser event on
-/// any failure.
+/// forwarded request.
+///
+/// ## Enrichment credential scope
+/// When PR metadata is fetchable (`org_repo` + `pr_number` for REST, or `pull_request_id` for
+/// GraphQL `mergePullRequest`), a background task performs a single read-only lookup against the
+/// exact configured route upstream (`forward::upstream_url`) within a 2s timeout, forwarding the
+/// caller's `Authorization` header (already marked sensitive; never retained, logged, or sent to
+/// any other host). Any lookup failure sets `enrichment_status = "unresolved"` rather than
+/// dropping the event or leaving silent nulls unexplained.
 fn emit_dry_run_would_hold(
     app: &Arc<PtApp>,
     headers: &http::HeaderMap,
@@ -964,6 +970,7 @@ fn emit_dry_run_would_hold(
     body: Option<&[u8]>,
 ) {
     let classified = ap_core::github::classify_request(method, rel, body);
+    let is_merge = classified.action_class == "github.pull_request.merge";
     let mut rec = ap_core::audit::WouldHoldRec {
         event: "would_hold",
         dry_run: true,
@@ -972,13 +979,90 @@ fn emit_dry_run_would_hold(
         route: Some(route.name.clone()),
         method: method.to_string(),
         path: rel.to_string(),
-        action_class: classified.action_class,
+        action_class: classified.action_class.clone(),
         org_repo: classified.org_repo.clone(),
         pr_number: classified.pr_number,
         pr_title: None,
         pr_author: None,
         ci_state: None,
+        enrichment_status: Some(if is_merge {
+            "unresolved".to_string()
+        } else {
+            "not_applicable".to_string()
+        }),
     };
+
+    let auth_header = headers.get(header::AUTHORIZATION).cloned();
+
+    // Case 1: GraphQL mergePullRequest with a `pullRequestId` node ID -> `node(id:)` lookup.
+    if let Some(pr_id) = classified.pull_request_id {
+        let app_bg = Arc::clone(app);
+        let gql_url = forward::upstream_url(route, "/graphql");
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                let query = serde_json::json!({
+                    "query": "query($id: ID!) { node(id: $id) { ... on PullRequest { number title author { login } repository { nameWithOwner } commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } } } }",
+                    "variables": { "id": pr_id }
+                });
+                let mut req = app_bg
+                    .client
+                    .post(&gql_url)
+                    .header(header::ACCEPT, "application/vnd.github+json")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::USER_AGENT, "openab-sentinel")
+                    .body(query.to_string());
+                if let Some(ref auth) = auth_header {
+                    req = req.header(header::AUTHORIZATION, auth.clone());
+                }
+                if let Ok(resp) = req.send().await {
+                    if resp.status().is_success() {
+                        if let Ok(bytes) = resp.bytes().await {
+                            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                                if let Some(node) = val.get("data").and_then(|d| d.get("node")) {
+                                    rec.org_repo = node
+                                        .get("repository")
+                                        .and_then(|r| r.get("nameWithOwner"))
+                                        .and_then(|v| v.as_str())
+                                        .map(str::to_string);
+                                    rec.pr_number = node.get("number").and_then(|v| v.as_u64());
+                                    rec.pr_title = node
+                                        .get("title")
+                                        .and_then(|v| v.as_str())
+                                        .map(str::to_string);
+                                    rec.pr_author = node
+                                        .get("author")
+                                        .and_then(|a| a.get("login"))
+                                        .and_then(|v| v.as_str())
+                                        .map(str::to_string);
+                                    rec.ci_state = node
+                                        .get("commits")
+                                        .and_then(|c| c.get("nodes"))
+                                        .and_then(|n| n.get(0))
+                                        .and_then(|n| n.get("commit"))
+                                        .and_then(|c| c.get("statusCheckRollup"))
+                                        .and_then(|s| s.get("state"))
+                                        .and_then(|v| v.as_str())
+                                        .map(str::to_string);
+                                    if rec.org_repo.is_some() || rec.pr_title.is_some() {
+                                        rec.enrichment_status = Some(if rec.ci_state.is_some() {
+                                            "resolved".to_string()
+                                        } else {
+                                            "partial".to_string()
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+            .await;
+            app_bg.audit.write_would_hold(&rec);
+        });
+        return;
+    }
+
+    // Case 2: REST PR with `org_repo` and `pr_number`.
     let (Some(org_repo), Some(pr_number)) = (classified.org_repo, classified.pr_number) else {
         app.audit.write_would_hold(&rec);
         return;
@@ -987,7 +1071,6 @@ fn emit_dry_run_would_hold(
     let app_bg = Arc::clone(app);
     let pr_url = forward::upstream_url(route, &format!("/repos/{org_repo}/pulls/{pr_number}"));
     let route_clone = route.clone();
-    let auth_header = headers.get(header::AUTHORIZATION).cloned();
 
     tokio::spawn(async move {
         let _ = tokio::time::timeout(Duration::from_secs(2), async {
@@ -1044,6 +1127,71 @@ fn emit_dry_run_would_hold(
                                         }
                                     }
                                 }
+                                // If legacy commit status is absent/pending, also check check-runs.
+                                if rec.ci_state.as_deref().is_none_or(|s| s == "pending") {
+                                    let cr_url = forward::upstream_url(
+                                        &route_clone,
+                                        &format!("/repos/{org_repo}/commits/{sha}/check-runs"),
+                                    );
+                                    let mut creq = app_bg
+                                        .client
+                                        .get(&cr_url)
+                                        .header(header::ACCEPT, "application/vnd.github+json")
+                                        .header(header::USER_AGENT, "openab-sentinel");
+                                    if let Some(ref auth) = auth_header {
+                                        creq = creq.header(header::AUTHORIZATION, auth.clone());
+                                    }
+                                    if let Ok(cresp) = creq.send().await {
+                                        if cresp.status().is_success() {
+                                            if let Ok(cbytes) = cresp.bytes().await {
+                                                if let Ok(cjson) =
+                                                    serde_json::from_slice::<serde_json::Value>(
+                                                        &cbytes,
+                                                    )
+                                                {
+                                                    if let Some(runs) = cjson
+                                                        .get("check_runs")
+                                                        .and_then(|r| r.as_array())
+                                                    {
+                                                        if !runs.is_empty() {
+                                                            let any_fail = runs.iter().any(|r| {
+                                                                matches!(
+                                                                    r.get("conclusion")
+                                                                        .and_then(|c| c.as_str()),
+                                                                    Some(
+                                                                        "failure"
+                                                                            | "timed_out"
+                                                                            | "cancelled"
+                                                                            | "action_required"
+                                                                    )
+                                                                )
+                                                            });
+                                                            let all_done = runs.iter().all(|r| {
+                                                                r.get("status")
+                                                                    .and_then(|s| s.as_str())
+                                                                    == Some("completed")
+                                                            });
+                                                            rec.ci_state = Some(if any_fail {
+                                                                "failure".to_string()
+                                                            } else if all_done {
+                                                                "success".to_string()
+                                                            } else {
+                                                                "pending".to_string()
+                                                            });
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if rec.pr_title.is_some() || rec.pr_author.is_some() {
+                                rec.enrichment_status = Some(if rec.ci_state.is_some() {
+                                    "resolved".to_string()
+                                } else {
+                                    "partial".to_string()
+                                });
                             }
                         }
                     }

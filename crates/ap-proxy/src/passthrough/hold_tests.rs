@@ -165,6 +165,67 @@ async fn serve(
             .unwrap());
     }
     if parts.method == hyper::Method::GET
+        && (parts.uri.path().starts_with("/repos/pag-fail/")
+            || parts.uri.path().starts_with("/repos/pag-pend/")
+            || parts.uri.path().starts_with("/repos/pag-trunc/"))
+    {
+        let p = parts.uri.path();
+        let q = parts.uri.query().unwrap_or("");
+        if p.ends_with("/pulls/7") {
+            return Ok(hyper::Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .body(full(
+                    r#"{"title":"Paginated PR","user":{"login":"pahud"},"head":{"sha":"sha1"}}"#,
+                ))
+                .unwrap());
+        }
+        if p.ends_with("/commits/sha1/status") {
+            return Ok(hyper::Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .body(full(r#"{"state":"success","total_count":1}"#))
+                .unwrap());
+        }
+        if p.ends_with("/commits/sha1/check-runs") {
+            if q.contains("page=2") {
+                if p.starts_with("/repos/pag-trunc/") {
+                    return Ok(hyper::Response::builder()
+                        .status(500)
+                        .body(full("upstream error"))
+                        .unwrap());
+                }
+                let run = if p.starts_with("/repos/pag-fail/") {
+                    r#"{"check_runs":[{"status":"completed","conclusion":"failure"}],"total_count":31}"#
+                } else {
+                    r#"{"check_runs":[{"status":"in_progress","conclusion":null}],"total_count":31}"#
+                };
+                return Ok(hyper::Response::builder()
+                    .status(200)
+                    .header("content-type", "application/json")
+                    .body(full(run))
+                    .unwrap());
+            }
+            let green_runs: Vec<&str> =
+                vec![r#"{"status":"completed","conclusion":"success"}"#; 30];
+            let body_json = format!(
+                r#"{{"total_count":31,"check_runs":[{}]}}"#,
+                green_runs.join(",")
+            );
+            let next_link = format!("<{p}?per_page=30&page=2>; rel=\"next\"");
+            return Ok(hyper::Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .header("link", next_link)
+                .body(
+                    Full::new(Bytes::from(body_json))
+                        .map_err(|never: Infallible| match never {})
+                        .boxed_unsync(),
+                )
+                .unwrap());
+        }
+    }
+    if parts.method == hyper::Method::GET
         && parts.uri.path() == "/repos/enrich-org/enrich-repo/pulls/7"
     {
         return Ok(hyper::Response::builder()
@@ -3683,5 +3744,54 @@ graphql_mutations = ["mergePullRequest"]
         assert_eq!(p.status.as_u16(), 200);
         let audit_text = String::from_utf8_lossy(&f.audit.lock().unwrap()).into_owned();
         assert!(!audit_text.contains("\"would_hold\""));
+    }
+
+    #[tokio::test]
+    async fn dry_run_rest_paginated_check_runs_never_false_greens() {
+        let (_mock, f) = setup_dry_run(true).await;
+
+        let req_fail = f
+            .builder(&f.key, "PUT", "/discord/repos/pag-fail/repo/pulls/7/merge")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{}"#))
+            .unwrap();
+        let (p, _) = f.send(req_fail).await.unwrap();
+        assert_eq!(p.status.as_u16(), 200);
+
+        let req_pend = f
+            .builder(&f.key, "PUT", "/discord/repos/pag-pend/repo/pulls/7/merge")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{}"#))
+            .unwrap();
+        let (p, _) = f.send(req_pend).await.unwrap();
+        assert_eq!(p.status.as_u16(), 200);
+
+        let req_trunc = f
+            .builder(&f.key, "PUT", "/discord/repos/pag-trunc/repo/pulls/7/merge")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{}"#))
+            .unwrap();
+        let (p, _) = f.send(req_trunc).await.unwrap();
+        assert_eq!(p.status.as_u16(), 200);
+
+        let events = wait_for_would_hold_lines(&f, 3).await;
+        let fail_ev = events
+            .iter()
+            .find(|e| e["org_repo"] == "pag-fail/repo")
+            .unwrap();
+        assert_eq!(fail_ev["ci_state"], "failure");
+
+        let pend_ev = events
+            .iter()
+            .find(|e| e["org_repo"] == "pag-pend/repo")
+            .unwrap();
+        assert_eq!(pend_ev["ci_state"], "pending");
+
+        let trunc_ev = events
+            .iter()
+            .find(|e| e["org_repo"] == "pag-trunc/repo")
+            .unwrap();
+        assert_eq!(trunc_ev["ci_state"], "pending");
+        assert_ne!(trunc_ev["ci_state"], "success");
     }
 }

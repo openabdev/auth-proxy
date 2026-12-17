@@ -1131,31 +1131,102 @@ fn emit_dry_run_would_hold(
                                     _ => None,
                                 };
 
-                                let cr_url = forward::upstream_url(
+                                let base_prefix = forward::upstream_url(&route_clone, "");
+                                let mut next_url = Some(forward::upstream_url(
                                     &route_clone,
-                                    &format!("/repos/{org_repo}/commits/{sha}/check-runs"),
-                                );
-                                let mut creq = app_bg
-                                    .client
-                                    .get(&cr_url)
-                                    .header(header::ACCEPT, "application/vnd.github+json")
-                                    .header(header::USER_AGENT, "openab-sentinel");
-                                if let Some(ref auth) = auth_header {
-                                    creq = creq.header(header::AUTHORIZATION, auth.clone());
-                                }
-                                let cr_json = match creq.send().await {
-                                    Ok(cresp) if cresp.status().is_success() => cresp
-                                        .bytes()
-                                        .await
-                                        .ok()
-                                        .and_then(|b| serde_json::from_slice(&b).ok()),
-                                    _ => None,
-                                };
-
-                                rec.ci_state = Some(ap_core::github::CiState::from_rest_checks(
-                                    status_json.as_ref(),
-                                    cr_json.as_ref(),
+                                    &format!(
+                                        "/repos/{org_repo}/commits/{sha}/check-runs?per_page=100"
+                                    ),
                                 ));
+                                let mut all_runs: Vec<serde_json::Value> = Vec::new();
+                                let mut cr_ok = true;
+                                let mut truncated = false;
+                                let mut expected_total: Option<usize> = None;
+                                const MAX_CHECK_RUN_PAGES: usize = 10;
+
+                                for page_idx in 0..MAX_CHECK_RUN_PAGES {
+                                    let Some(url) = next_url.take() else {
+                                        break;
+                                    };
+                                    let mut creq = app_bg
+                                        .client
+                                        .get(&url)
+                                        .header(header::ACCEPT, "application/vnd.github+json")
+                                        .header(header::USER_AGENT, "openab-sentinel");
+                                    if let Some(ref auth) = auth_header {
+                                        creq = creq.header(header::AUTHORIZATION, auth.clone());
+                                    }
+                                    let Ok(cresp) = creq.send().await else {
+                                        cr_ok = false;
+                                        truncated = true;
+                                        break;
+                                    };
+                                    if !cresp.status().is_success() {
+                                        cr_ok = false;
+                                        truncated = true;
+                                        break;
+                                    }
+                                    let link_next = cresp
+                                        .headers()
+                                        .get(header::LINK)
+                                        .and_then(|v| v.to_str().ok())
+                                        .and_then(ap_core::github::CiState::parse_next_link);
+                                    let Ok(cbytes) = cresp.bytes().await else {
+                                        cr_ok = false;
+                                        truncated = true;
+                                        break;
+                                    };
+                                    let Ok(cjson) =
+                                        serde_json::from_slice::<serde_json::Value>(&cbytes)
+                                    else {
+                                        cr_ok = false;
+                                        truncated = true;
+                                        break;
+                                    };
+                                    if let Some(tc) =
+                                        cjson.get("total_count").and_then(|v| v.as_u64())
+                                    {
+                                        expected_total = Some(tc as usize);
+                                    }
+                                    if let Some(runs) =
+                                        cjson.get("check_runs").and_then(|r| r.as_array())
+                                    {
+                                        all_runs.extend(runs.iter().cloned());
+                                    } else {
+                                        cr_ok = false;
+                                        truncated = true;
+                                        break;
+                                    }
+                                    if let Some(raw_next) = link_next {
+                                        if page_idx + 1 >= MAX_CHECK_RUN_PAGES {
+                                            truncated = true;
+                                            break;
+                                        }
+                                        // Only follow relative paths or same-origin URLs (never leak
+                                        // Authorization to a different host).
+                                        if raw_next.starts_with('/') {
+                                            next_url = Some(forward::upstream_url(
+                                                &route_clone,
+                                                &raw_next,
+                                            ));
+                                        } else if raw_next.starts_with(&base_prefix) {
+                                            next_url = Some(raw_next);
+                                        } else {
+                                            truncated = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if expected_total.is_some_and(|tc| tc > all_runs.len()) {
+                                    truncated = true;
+                                }
+
+                                rec.ci_state =
+                                    Some(ap_core::github::CiState::from_rest_checks_paginated(
+                                        status_json.as_ref(),
+                                        if cr_ok { Some(&all_runs) } else { None },
+                                        truncated,
+                                    ));
                             }
                             if rec.pr_title.is_some() || rec.pr_author.is_some() {
                                 rec.enrichment_status = Some(

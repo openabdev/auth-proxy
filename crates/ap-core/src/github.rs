@@ -284,12 +284,46 @@ impl CiState {
         }
     }
 
+    /// Parse the `rel="next"` URL from an HTTP `Link` header.
+    pub fn parse_next_link(link_header: &str) -> Option<String> {
+        for part in link_header.split(',') {
+            let mut segments = part.split(';').map(str::trim);
+            let url_part = segments.next()?;
+            let has_next = segments.any(|s| {
+                s.eq_ignore_ascii_case("rel=\"next\"") || s.eq_ignore_ascii_case("rel='next'")
+            });
+            if has_next && url_part.starts_with('<') && url_part.ends_with('>') {
+                return Some(url_part[1..url_part.len() - 1].to_string());
+            }
+        }
+        Option::None
+    }
+
     /// Conservatively derive normalized `CiState` from REST `/commits/{sha}/status` and
-    /// `/commits/{sha}/check-runs`. Incomplete evidence (either endpoint missing/errored) never
-    /// reports `Success`.
+    /// `/commits/{sha}/check-runs`. Incomplete or truncated evidence never reports `Success`.
     pub fn from_rest_checks(
         status_json: Option<&serde_json::Value>,
         check_runs_json: Option<&serde_json::Value>,
+    ) -> Self {
+        let runs = check_runs_json
+            .and_then(|cj| cj.get("check_runs"))
+            .and_then(|r| r.as_array())
+            .map(Vec::as_slice);
+        let total_count = check_runs_json
+            .and_then(|cj| cj.get("total_count"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+        let truncated = runs.is_some_and(|r| total_count > r.len());
+        Self::from_rest_checks_paginated(status_json, runs, truncated)
+    }
+
+    /// Derive normalized `CiState` from REST commit status and aggregated paginated check-runs.
+    /// When `truncated` is true (e.g. pagination hit cap, a page failed, or `total_count` >
+    /// collected runs), `Success` is never returned.
+    pub fn from_rest_checks_paginated(
+        status_json: Option<&serde_json::Value>,
+        check_runs: Option<&[serde_json::Value]>,
+        truncated: bool,
     ) -> Self {
         let mut any_failure = false;
         let mut any_error = false;
@@ -316,48 +350,46 @@ impl CiState {
             }
         }
 
-        match check_runs_json {
-            None => {
+        if truncated {
+            any_pending = true;
+        }
+        match check_runs {
+            Option::None => {
                 // Missing check-runs evidence: cannot claim success.
                 any_pending = true;
             }
-            Some(cj) => {
-                if let Some(runs) = cj.get("check_runs").and_then(|r| r.as_array()) {
-                    if !runs.is_empty() {
-                        let mut all_ok = true;
-                        for r in runs {
-                            let status = r.get("status").and_then(|s| s.as_str());
-                            let conclusion = r.get("conclusion").and_then(|c| c.as_str());
-                            if status != Some("completed") {
-                                any_pending = true;
-                                all_ok = false;
-                            } else {
-                                match conclusion {
-                                    Some(
-                                        "failure" | "timed_out" | "action_required"
-                                        | "startup_failure",
-                                    ) => {
-                                        any_failure = true;
-                                        all_ok = false;
-                                    }
-                                    Some("cancelled") => {
-                                        any_error = true;
-                                        all_ok = false;
-                                    }
-                                    Some("success" | "neutral" | "skipped") => {}
-                                    _ => {
-                                        any_pending = true;
-                                        all_ok = false;
-                                    }
+            Some(runs) => {
+                if !runs.is_empty() {
+                    let mut all_ok = true;
+                    for r in runs {
+                        let status = r.get("status").and_then(|s| s.as_str());
+                        let conclusion = r.get("conclusion").and_then(|c| c.as_str());
+                        if status != Some("completed") {
+                            any_pending = true;
+                            all_ok = false;
+                        } else {
+                            match conclusion {
+                                Some(
+                                    "failure" | "timed_out" | "action_required" | "startup_failure",
+                                ) => {
+                                    any_failure = true;
+                                    all_ok = false;
+                                }
+                                Some("cancelled") => {
+                                    any_error = true;
+                                    all_ok = false;
+                                }
+                                Some("success" | "neutral" | "skipped") => {}
+                                _ => {
+                                    any_pending = true;
+                                    all_ok = false;
                                 }
                             }
                         }
-                        if all_ok {
-                            has_passing = true;
-                        }
                     }
-                } else {
-                    any_pending = true;
+                    if all_ok && !truncated {
+                        has_passing = true;
+                    }
                 }
             }
         }

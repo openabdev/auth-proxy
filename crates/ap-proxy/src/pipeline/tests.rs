@@ -219,7 +219,7 @@ async fn refused_request_audit_holds_no_caller_key_surrogate_or_credential() {
 }
 
 #[tokio::test]
-async fn stage3_durable_gate_blocks_upstream_and_logs_decision_before_credential_read() {
+async fn stage3_durable_gate_blocks_upstream_and_logs_decision() {
     let up: Upstream = start_upstream().await;
     let mut f = Fixture::new("stage3", &up);
     let surrogate = register_session(&f.app, IDENTITY, "sess-1", 1);
@@ -240,12 +240,8 @@ async fn stage3_durable_gate_blocks_upstream_and_logs_decision_before_credential
     };
     let mut params = crate::durable::writer::Params::from_config(&audit_cfg);
     params.ready_writes = 0;
-    let sink = crate::durable::DurableSink::start(
-        Box::new(mem.clone()),
-        params,
-        Arc::new(|_| {}),
-    )
-    .unwrap();
+    let sink = crate::durable::DurableSink::start(Box::new(mem.clone()), params, Arc::new(|_| {}))
+        .unwrap();
     Arc::get_mut(&mut f.app).unwrap().durable = Some(sink.clone());
     let (s1, _, _) = run_request(&f.app, agent_request("POST", "/", &f.caller, &surrogate)).await;
     assert_eq!(s1, StatusCode::OK);

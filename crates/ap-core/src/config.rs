@@ -574,7 +574,21 @@ pub enum BodyOp {
     Exists,
 }
 
-#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
+/// Typed scalar value for `BodyOp::Eq` predicates.
+///
+/// Type-sensitive: a TOML string (`"1"`, `"true"`, `"null"`) only matches a JSON
+/// string; a TOML boolean only matches a JSON boolean; a TOML integer/float only
+/// matches a JSON number.
+#[derive(Debug, Deserialize, Clone, PartialEq)]
+#[serde(untagged)]
+pub enum BodyValue {
+    String(String),
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+}
+
+#[derive(Debug, Deserialize, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct BodyPredicate {
     /// RFC 6901 JSON Pointer string (`""` or starting with `/`).
@@ -582,7 +596,7 @@ pub struct BodyPredicate {
     pub op: BodyOp,
     /// Required iff `op == Eq`; forbidden when `op == Exists`.
     #[serde(default)]
-    pub value: Option<String>,
+    pub value: Option<BodyValue>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -1382,6 +1396,12 @@ impl Config {
         // route and method. Hold wins when both match, but a spelling of the held resource that
         // the pattern does not claim (a trailing `/`, a path parameter) would still reach the
         // allow grant, so the overlap is refused instead of relied on.
+        //
+        // Exemption: predicate-scoped hold grants (`body_predicates` / `graphql_mutations`)
+        // intentionally coexist with overlapping plain `allow` grants so non-matching payloads
+        // fall through to `allow`. At runtime, `policy::Snapshot::evaluate_verdict_with_body`
+        // preserves `hold_shadow` (trailing `/` of a held path is denied instead of reaching
+        // `allow`) and evaluates `Hold` before `Allow`, failing closed to `Hold` on errors.
         for h in self.grants.iter().filter(|g| {
             g.decision == Decision::Hold
                 && g.body_predicates.is_empty()
@@ -1561,14 +1581,20 @@ impl Config {
                 valid_json_pointer(&bp.pointer).map_err(|why| {
                     invalid(format!("grant body_predicate {:?}: {why}", bp.pointer))
                 })?;
-                match bp.op {
-                    BodyOp::Eq if bp.value.is_none() => {
+                match (&bp.op, &bp.value) {
+                    (BodyOp::Eq, None) => {
                         return Err(invalid(format!(
                             "grant body_predicate {:?} with op \"eq\" requires a value",
                             bp.pointer
                         )));
                     }
-                    BodyOp::Exists if bp.value.is_some() => {
+                    (BodyOp::Eq, Some(BodyValue::Float(f))) if !f.is_finite() => {
+                        return Err(invalid(format!(
+                            "grant body_predicate {:?} float value must be finite",
+                            bp.pointer
+                        )));
+                    }
+                    (BodyOp::Exists, Some(_)) => {
                         return Err(invalid(format!(
                             "grant body_predicate {:?} with op \"exists\" must not set a value",
                             bp.pointer
@@ -3189,6 +3215,22 @@ body_predicates = [{{ pointer = "/state/reason", op = "exists" }}]
 "#
         );
         assert!(load(&dup_across).is_err());
+
+        // typed scalar values (bool, int, float) accepted; non-finite float and non-scalars rejected
+        let bool_val = valid.replace(r#"value = "closed""#, "value = true");
+        assert!(load(&bool_val).is_ok());
+        let int_val = valid.replace(r#"value = "closed""#, "value = 42");
+        assert!(load(&int_val).is_ok());
+        let float_val = valid.replace(r#"value = "closed""#, "value = 1.5");
+        assert!(load(&float_val).is_ok());
+        let nan_val = valid.replace(r#"value = "closed""#, "value = nan");
+        assert!(load(&nan_val).is_err());
+        let inf_val = valid.replace(r#"value = "closed""#, "value = inf");
+        assert!(load(&inf_val).is_err());
+        let array_val = valid.replace(r#"value = "closed""#, "value = [1, 2]");
+        assert!(load(&array_val).is_err());
+        let table_val = valid.replace(r#"value = "closed""#, "value = { a = 1 }");
+        assert!(load(&table_val).is_err());
     }
 
     #[test]
@@ -3235,5 +3277,54 @@ graphql_mutations = ["mergePullRequest"]
             r#"graphql_mutations = ["addProjectV2ItemById"]"#,
         );
         assert!(load(&dup_mut).is_err());
+    }
+
+    #[test]
+    fn predicate_hold_with_plain_allow_prefix_and_trailing_slash_rules() {
+        let cfg = r#"
+version = 1
+[listen]
+proxy = "127.0.0.1:8443"
+[limits]
+max_body_bytes = 65536
+[passthrough]
+public_authority = "gate.example.test"
+[[identity]]
+name = "muse"
+caller_key_sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+[[route]]
+name = "github"
+mode = "passthrough"
+host = "api.github.com"
+[[grant]]
+identity = "muse"
+route = "github"
+methods = ["PATCH"]
+paths = ["/repos/"]
+decision = "allow"
+[[grant]]
+identity = "muse"
+route = "github"
+methods = ["PATCH"]
+path_patterns = ["/repos/*/*/issues/*"]
+decision = "hold"
+body_predicates = [{ pointer = "/state", op = "eq", value = "closed" }]
+"#;
+        // Predicate hold + plain allow prefix loads cleanly.
+        assert!(load(cfg).is_ok());
+
+        // Without predicates, hold + plain allow prefix is rejected.
+        let unpredicated = cfg.replace(
+            r#"body_predicates = [{ pointer = "/state", op = "eq", value = "closed" }]"#,
+            "",
+        );
+        assert!(load(&unpredicated).is_err());
+
+        // Trailing slash in hold path_patterns is rejected.
+        let trailing_slash = cfg.replace(
+            r#"path_patterns = ["/repos/*/*/issues/*"]"#,
+            r#"path_patterns = ["/repos/*/*/issues/*/"]"#,
+        );
+        assert!(load(&trailing_slash).is_err());
     }
 }

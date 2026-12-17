@@ -3,7 +3,7 @@
 //! The snapshot answers one question: may this identity make this request on this route?
 //! Reloading is the caller's job (ap-proxy stats the file and swaps in a new snapshot).
 
-use crate::config::{BodyOp, BodyPredicate, Config, Decision, Grant, Route};
+use crate::config::{BodyOp, BodyPredicate, BodyValue, Config, Decision, Grant, Route};
 use crate::error::Code;
 use graphql_parser::query::{parse_query, Definition, OperationDefinition, Selection};
 use std::collections::{BTreeMap, HashMap};
@@ -298,37 +298,63 @@ fn eval_body_predicates(preds: &[BodyPredicate], bytes: &[u8]) -> Result<bool, (
                 }
             }
             BodyOp::Eq => {
-                let expected = pred.value.as_deref().ok_or(())?;
+                let expected = pred.value.as_ref().ok_or(())?;
                 match resolved {
                     None => return Ok(false),
-                    Some(serde_json::Value::String(s)) => {
-                        if s != expected {
+                    Some(actual) => {
+                        if !body_value_eq(expected, actual)? {
                             return Ok(false);
                         }
-                    }
-                    Some(serde_json::Value::Number(n)) => {
-                        if n.to_string() != expected {
-                            return Ok(false);
-                        }
-                    }
-                    Some(serde_json::Value::Bool(b)) => {
-                        if b.to_string() != expected {
-                            return Ok(false);
-                        }
-                    }
-                    Some(serde_json::Value::Null) => {
-                        if expected != "null" {
-                            return Ok(false);
-                        }
-                    }
-                    Some(serde_json::Value::Array(_) | serde_json::Value::Object(_)) => {
-                        return Err(());
                     }
                 }
             }
         }
     }
     Ok(true)
+}
+
+fn body_value_eq(expected: &BodyValue, actual: &serde_json::Value) -> Result<bool, ()> {
+    match (expected, actual) {
+        (BodyValue::String(e), serde_json::Value::String(a)) => Ok(e == a),
+        (BodyValue::Bool(e), serde_json::Value::Bool(a)) => Ok(e == a),
+        (BodyValue::Int(e), serde_json::Value::Number(n)) => Ok(json_number_eq_int(n, *e)),
+        (BodyValue::Float(e), serde_json::Value::Number(n)) => Ok(json_number_eq_float(n, *e)),
+        (_, serde_json::Value::Array(_) | serde_json::Value::Object(_)) => Err(()),
+        _ => Ok(false),
+    }
+}
+
+fn json_number_eq_int(n: &serde_json::Number, expected: i64) -> bool {
+    if let Some(a) = n.as_i64() {
+        return a == expected;
+    }
+    if let Some(a) = n.as_u64() {
+        return i128::from(a) == i128::from(expected);
+    }
+    if let Some(a) = n.as_f64() {
+        // Match finite integral floats (e.g. `1.0`, `1e0`) that round-trip to `expected`.
+        if a.is_finite() && a.fract() == 0.0 && a >= (i64::MIN as f64) && a < 9223372036854775808.0
+        {
+            let ai = a as i64;
+            return ai == expected && (ai as f64) == a;
+        }
+    }
+    false
+}
+
+fn json_number_eq_float(n: &serde_json::Number, expected: f64) -> bool {
+    if !expected.is_finite() {
+        return false;
+    }
+    if expected.fract() == 0.0 {
+        if let Some(ai) = n.as_i64() {
+            return (ai as f64) == expected && (expected as i64) == ai;
+        }
+        if let Some(au) = n.as_u64() {
+            return (au as f64) == expected && (expected as u64) == au;
+        }
+    }
+    n.as_f64() == Some(expected)
 }
 
 enum GraphQlOutcome {
@@ -846,6 +872,17 @@ body_predicates = [{ pointer = "/force", op = "exists" }]
             snap.evaluate_verdict_with_body("muse", "github", "PATCH", "/repos/o/r/issues/1", None),
             Ok(Verdict::Hold)
         );
+        // Trailing slash of a predicate-held path is denied by hold_shadow
+        assert_eq!(
+            snap.evaluate_verdict_with_body(
+                "muse",
+                "github",
+                "PATCH",
+                "/repos/o/r/issues/1/",
+                Some(br#"{"title":"fix typo"}"#),
+            ),
+            Err(Code::PolicyDenied)
+        );
         // exists predicate
         assert_eq!(
             snap.evaluate_verdict_with_body(
@@ -866,6 +903,276 @@ body_predicates = [{ pointer = "/force", op = "exists" }]
                 Some(br#"{"other":1}"#),
             ),
             Err(Code::PolicyDenied)
+        );
+    }
+
+    #[test]
+    fn body_predicate_eq_is_type_sensitive_and_prevents_format_evasion() {
+        let cfg = crate::config::load(
+            r#"
+version = 1
+[listen]
+proxy = "127.0.0.1:8443"
+[limits]
+max_body_bytes = 65536
+[passthrough]
+public_authority = "gate.example.test"
+[[identity]]
+name = "muse"
+caller_key_sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+[[route]]
+name = "github"
+mode = "passthrough"
+host = "api.github.com"
+# String "true" vs bool true
+[[grant]]
+identity = "muse"
+route = "github"
+methods = ["POST"]
+path_patterns = ["/str-bool"]
+decision = "allow"
+[[grant]]
+identity = "muse"
+route = "github"
+methods = ["POST"]
+path_patterns = ["/str-bool"]
+decision = "hold"
+body_predicates = [{ pointer = "/flag", op = "eq", value = "true" }]
+[[grant]]
+identity = "muse"
+route = "github"
+methods = ["POST"]
+path_patterns = ["/typed-bool"]
+decision = "allow"
+[[grant]]
+identity = "muse"
+route = "github"
+methods = ["POST"]
+path_patterns = ["/typed-bool"]
+decision = "hold"
+body_predicates = [{ pointer = "/flag", op = "eq", value = true }]
+# String "1" vs int 1 (and numeric format variants 1.0, 1e0)
+[[grant]]
+identity = "muse"
+route = "github"
+methods = ["POST"]
+path_patterns = ["/str-int"]
+decision = "allow"
+[[grant]]
+identity = "muse"
+route = "github"
+methods = ["POST"]
+path_patterns = ["/str-int"]
+decision = "hold"
+body_predicates = [{ pointer = "/count", op = "eq", value = "1" }]
+[[grant]]
+identity = "muse"
+route = "github"
+methods = ["POST"]
+path_patterns = ["/typed-int"]
+decision = "allow"
+[[grant]]
+identity = "muse"
+route = "github"
+methods = ["POST"]
+path_patterns = ["/typed-int"]
+decision = "hold"
+body_predicates = [{ pointer = "/count", op = "eq", value = 1 }]
+# Float 1.5 and scientific notation 15e-1
+[[grant]]
+identity = "muse"
+route = "github"
+methods = ["POST"]
+path_patterns = ["/typed-float"]
+decision = "allow"
+[[grant]]
+identity = "muse"
+route = "github"
+methods = ["POST"]
+path_patterns = ["/typed-float"]
+decision = "hold"
+body_predicates = [{ pointer = "/ratio", op = "eq", value = 1.5 }]
+# String "null" does not match JSON null
+[[grant]]
+identity = "muse"
+route = "github"
+methods = ["POST"]
+path_patterns = ["/str-null"]
+decision = "allow"
+[[grant]]
+identity = "muse"
+route = "github"
+methods = ["POST"]
+path_patterns = ["/str-null"]
+decision = "hold"
+body_predicates = [{ pointer = "/v", op = "eq", value = "null" }]
+"#,
+        )
+        .unwrap();
+        let snap = Snapshot::from_config(&cfg);
+
+        // String "true" matches string "true", not bool true
+        assert_eq!(
+            snap.evaluate_verdict_with_body(
+                "muse",
+                "github",
+                "POST",
+                "/str-bool",
+                Some(br#"{"flag":"true"}"#)
+            ),
+            Ok(Verdict::Hold)
+        );
+        assert_eq!(
+            snap.evaluate_verdict_with_body(
+                "muse",
+                "github",
+                "POST",
+                "/str-bool",
+                Some(br#"{"flag":true}"#)
+            ),
+            Ok(Verdict::Allow)
+        );
+
+        // Bool true matches bool true, not string "true" or number 1
+        assert_eq!(
+            snap.evaluate_verdict_with_body(
+                "muse",
+                "github",
+                "POST",
+                "/typed-bool",
+                Some(br#"{"flag":true}"#)
+            ),
+            Ok(Verdict::Hold)
+        );
+        assert_eq!(
+            snap.evaluate_verdict_with_body(
+                "muse",
+                "github",
+                "POST",
+                "/typed-bool",
+                Some(br#"{"flag":"true"}"#)
+            ),
+            Ok(Verdict::Allow)
+        );
+        assert_eq!(
+            snap.evaluate_verdict_with_body(
+                "muse",
+                "github",
+                "POST",
+                "/typed-bool",
+                Some(br#"{"flag":1}"#)
+            ),
+            Ok(Verdict::Allow)
+        );
+
+        // String "1" matches string "1", not number 1 or 1.0
+        assert_eq!(
+            snap.evaluate_verdict_with_body(
+                "muse",
+                "github",
+                "POST",
+                "/str-int",
+                Some(br#"{"count":"1"}"#)
+            ),
+            Ok(Verdict::Hold)
+        );
+        assert_eq!(
+            snap.evaluate_verdict_with_body(
+                "muse",
+                "github",
+                "POST",
+                "/str-int",
+                Some(br#"{"count":1}"#)
+            ),
+            Ok(Verdict::Allow)
+        );
+        assert_eq!(
+            snap.evaluate_verdict_with_body(
+                "muse",
+                "github",
+                "POST",
+                "/str-int",
+                Some(br#"{"count":1.0}"#)
+            ),
+            Ok(Verdict::Allow)
+        );
+
+        // Int 1 matches 1, 1.0, and 1e0 (prevents numeric format evasion), not "1" or true
+        for body in [
+            br#"{"count":1}"#.as_slice(),
+            br#"{"count":1.0}"#,
+            br#"{"count":1e0}"#,
+        ] {
+            assert_eq!(
+                snap.evaluate_verdict_with_body("muse", "github", "POST", "/typed-int", Some(body)),
+                Ok(Verdict::Hold)
+            );
+        }
+        assert_eq!(
+            snap.evaluate_verdict_with_body(
+                "muse",
+                "github",
+                "POST",
+                "/typed-int",
+                Some(br#"{"count":"1"}"#)
+            ),
+            Ok(Verdict::Allow)
+        );
+        assert_eq!(
+            snap.evaluate_verdict_with_body(
+                "muse",
+                "github",
+                "POST",
+                "/typed-int",
+                Some(br#"{"count":true}"#)
+            ),
+            Ok(Verdict::Allow)
+        );
+
+        // Float 1.5 matches 1.5 and 15e-1, not "1.5"
+        for body in [br#"{"ratio":1.5}"#.as_slice(), br#"{"ratio":15e-1}"#] {
+            assert_eq!(
+                snap.evaluate_verdict_with_body(
+                    "muse",
+                    "github",
+                    "POST",
+                    "/typed-float",
+                    Some(body)
+                ),
+                Ok(Verdict::Hold)
+            );
+        }
+        assert_eq!(
+            snap.evaluate_verdict_with_body(
+                "muse",
+                "github",
+                "POST",
+                "/typed-float",
+                Some(br#"{"ratio":"1.5"}"#)
+            ),
+            Ok(Verdict::Allow)
+        );
+
+        // String "null" matches string "null", not JSON null
+        assert_eq!(
+            snap.evaluate_verdict_with_body(
+                "muse",
+                "github",
+                "POST",
+                "/str-null",
+                Some(br#"{"v":"null"}"#)
+            ),
+            Ok(Verdict::Hold)
+        );
+        assert_eq!(
+            snap.evaluate_verdict_with_body(
+                "muse",
+                "github",
+                "POST",
+                "/str-null",
+                Some(br#"{"v":null}"#)
+            ),
+            Ok(Verdict::Allow)
         );
     }
 

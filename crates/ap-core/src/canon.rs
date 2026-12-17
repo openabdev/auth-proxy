@@ -109,9 +109,11 @@ const MAX_DECODE_LAYERS: usize = 4;
 /// valid UTF-8 (overlong forms such as `%c0%ae` included) and a path still decodable after
 /// [`MAX_DECODE_LAYERS`] layers are refused. A `.` or `..` segment is refused in every layer,
 /// also with a path parameter (`..;x`, and `..%3b`, which a decode-then-strip stack reads as
-/// `..;`). Raw empty interior segments (`//`), backslash and bytes the forwarder would
-/// percent-encode (non-ASCII, controls, space, DEL, `"`, `<`, `>`, backtick, `{`, `}`) are
-/// refused too, because for those the matched path would not be the path that is sent.
+/// `..;`). Raw empty interior segments (`//`), backslash, query/fragment delimiters (`?`, `#`),
+/// and bytes outside RFC 3986 `pchar | '/' | '%'` that `url::Url` or other URL parsers would
+/// percent-encode or rewrite (non-ASCII, controls, space, DEL, `"`, `<`, `>`, `[`, `]`, `^`,
+/// backtick, `{`, `|`, `}`) are refused too, because for those the matched path would not be
+/// the path that is sent.
 pub fn path_ambiguous(p: &str) -> bool {
     path_ambiguous_with(p, false)
 }
@@ -213,9 +215,8 @@ pub fn canonicalize_for_classified_match(p: &str) -> Option<CanonicalClassified>
 }
 
 fn path_ambiguous_with(p: &str, refuse_unreserved: bool) -> bool {
-    if p.contains('\\')
-        || p.bytes()
-            .any(|b| b <= 0x20 || b >= 0x7f || b"\"<>`{}".contains(&b))
+    if p.bytes()
+        .any(|b| b <= 0x20 || b >= 0x7f || b"\"#<>?[\\]^`{|}".contains(&b))
     {
         return true;
     }

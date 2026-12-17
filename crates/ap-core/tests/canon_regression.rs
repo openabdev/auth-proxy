@@ -706,3 +706,71 @@ fn duplicate_and_conflicting_headers_table() {
         assert!(!framing_refused(&hm(h), k), "{h:?}");
     }
 }
+
+#[test]
+fn url_rewritten_and_non_pchar_bytes_are_ambiguous() {
+    // Pinned fuzz crash from issue #90 (`canon_path` fuzz target: `^` -> `%5E` in `url::Url`).
+    let fuzz_crash = "/ap/apk_/ap/7pk^0123456789!bc/ap0123456789abc/ap";
+    assert!(path_ambiguous(fuzz_crash));
+    assert!(path_ambiguous_passthrough(fuzz_crash));
+
+    // Character-class matrix: every ASCII byte outside RFC 3986 `pchar | '/' | '%'`, plus
+    // non-ASCII, must fail closed so `url::Url` never rewrites an accepted path.
+    for b in 0u8..=0x20 {
+        let p = format!("/ap/k/r/a{}b", b as char);
+        assert!(
+            path_ambiguous(&p),
+            "control/space 0x{b:02x} must be refused"
+        );
+    }
+    for ch in [
+        '"', '#', '<', '>', '?', '[', '\\', ']', '^', '`', '{', '|', '}', '\x7f', 'é',
+    ] {
+        let p = format!("/ap/k/r/a{ch}b");
+        assert!(path_ambiguous(&p), "{ch:?} must be refused");
+        assert!(
+            path_ambiguous_passthrough(&p),
+            "{ch:?} must be refused in passthrough"
+        );
+    }
+
+    // Exhaustive ASCII invariant: every byte accepted by `path_ambiguous` must parse identically
+    // under both `http::Uri` and `url::Url`, and belong to RFC 3986 `pchar | '/' | '%'`.
+    for b in 0u8..=127 {
+        let p = format!("/ap/k/r/a{}b", b as char);
+        if !path_ambiguous(&p) {
+            let uri = Uri::from_str(&p).expect("accepted path must parse as http::Uri");
+            assert_eq!(uri.path(), p);
+            let url = url::Url::parse(&format!("https://example.test{p}"))
+                .expect("accepted path must parse as url::Url");
+            assert_eq!(url.path(), p);
+            let is_rfc3986_path_byte = b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'-' | b'.'
+                        | b'_'
+                        | b'~'
+                        | b'!'
+                        | b'$'
+                        | b'&'
+                        | b'\''
+                        | b'('
+                        | b')'
+                        | b'*'
+                        | b'+'
+                        | b','
+                        | b';'
+                        | b'='
+                        | b':'
+                        | b'@'
+                        | b'/'
+                        | b'%'
+                );
+            assert!(
+                is_rfc3986_path_byte,
+                "byte 0x{b:02x} ({:?}) is outside RFC 3986 pchar | '/' | '%'",
+                b as char
+            );
+        }
+    }
+}

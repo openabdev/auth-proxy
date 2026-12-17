@@ -3204,3 +3204,220 @@ async fn buttons_mode_link_is_the_view_token_not_the_request_id() {
     assert_ne!(token, id);
     assert!(!link.contains(&id), "the link must not name the request id");
 }
+
+mod phase1_tests {
+    use super::*;
+
+    const PHASE1_TAIL: &str = r#"
+[[grant]]
+identity = "muse-pilot"
+route = "discord"
+methods = ["DELETE"]
+path_patterns = ["/repos/*/*/git/refs/**"]
+decision = "hold"
+
+[[grant]]
+identity = "muse-pilot"
+route = "discord"
+methods = ["PATCH"]
+path_patterns = ["/repos/*/*/issues/*"]
+decision = "allow"
+
+[[grant]]
+identity = "muse-pilot"
+route = "discord"
+methods = ["PATCH"]
+path_patterns = ["/repos/*/*/issues/*"]
+decision = "hold"
+body_predicates = [{ pointer = "/state", op = "eq", value = "closed" }]
+
+[[grant]]
+identity = "muse-pilot"
+route = "discord"
+methods = ["POST"]
+path_patterns = ["/graphql"]
+decision = "allow"
+graphql_mutations = ["addProjectV2ItemById", "updateProjectV2ItemFieldValue"]
+
+[[grant]]
+identity = "muse-pilot"
+route = "discord"
+methods = ["POST"]
+path_patterns = ["/graphql"]
+decision = "hold"
+graphql_mutations = ["mergePullRequest"]
+
+[[grant]]
+identity = "muse-pilot"
+route = "discord"
+methods = ["POST"]
+path_patterns = ["/repos/*/*/issues/*/comments"]
+decision = "allow"
+"#;
+
+    async fn setup_phase1() -> (Mock, Ht) {
+        let mock = Mock::start().await;
+        let opts = Opts {
+            tail: PHASE1_TAIL.to_string(),
+            ..Opts::default()
+        };
+        let f = Ht::with("phase1", &mock.up, opts).await;
+        (mock, f)
+    }
+
+    fn json_req(f: &Ht, method: &str, path: &str, body: &'static [u8]) -> Request<Body> {
+        f.builder(&f.key, method, path)
+            .header("content-type", "application/json")
+            .header("content-length", body.len().to_string())
+            .body(Body::from(Bytes::from_static(body)))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn trailing_double_star_hold_and_approve_releases_upstream() {
+        let (mock, f) = setup_phase1().await;
+        let req = json_req(
+            &f,
+            "DELETE",
+            "/discord/repos/o/r/git/refs/heads/main",
+            b"{}",
+        );
+        let (p, _) = f.approved(req).await;
+        assert_eq!(p.status.as_u16(), 200);
+        let reqs = mock.reqs.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].uri, "/repos/o/r/git/refs/heads/main");
+    }
+
+    #[tokio::test]
+    async fn body_predicate_allows_non_closing_patch_and_holds_closing_and_malformed() {
+        let (mock, f) = setup_phase1().await;
+
+        // 1. Non-closing PATCH passes immediately without hold
+        let req_allow = json_req(
+            &f,
+            "PATCH",
+            "/discord/repos/o/r/issues/1",
+            br#"{"title":"rename"}"#,
+        );
+        let (p, _) = f.send(req_allow).await.unwrap();
+        assert_eq!(p.status.as_u16(), 200);
+        assert_eq!(f.held_ids().len(), 0);
+        assert_eq!(mock.reqs.lock().unwrap().len(), 1);
+
+        // 2. Closing PATCH is held and released on approve
+        let req_close = json_req(
+            &f,
+            "PATCH",
+            "/discord/repos/o/r/issues/1",
+            br#"{"state":"closed"}"#,
+        );
+        let (p, _) = f.approved(req_close).await;
+        assert_eq!(p.status.as_u16(), 200);
+        assert_eq!(mock.reqs.lock().unwrap().len(), 2);
+
+        // 3. Malformed JSON fails closed to Hold
+        let req_bad = json_req(&f, "PATCH", "/discord/repos/o/r/issues/1", b"{not-json");
+        let (p, _) = f.approved(req_bad).await;
+        assert_eq!(p.status.as_u16(), 200);
+        assert_eq!(mock.reqs.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn still_held_preserves_body_predicate_evaluation() {
+        let (_mock, f) = setup_phase1().await;
+        let snap = f.app.policy.current().unwrap().snap;
+        let route = snap.route("discord").unwrap();
+        let make_held = |body: &'static [u8]| crate::hold::HeldRequest {
+            method: "PATCH".to_string(),
+            route: "discord".to_string(),
+            upstream: crate::hold::Upstream::from_route(route),
+            generation: 1,
+            path: "/repos/o/r/issues/1".to_string(),
+            query: None,
+            headers: vec![],
+            body: Bytes::from_static(body),
+            token_admitted: false,
+        };
+        assert!(still_held(
+            &snap,
+            "muse-pilot",
+            &make_held(br#"{"state":"closed"}"#)
+        ));
+        assert!(!still_held(
+            &snap,
+            "muse-pilot",
+            &make_held(br#"{"title":"rename"}"#)
+        ));
+    }
+
+    #[tokio::test]
+    async fn graphql_ast_classification_end_to_end() {
+        let (_mock, f) = setup_phase1().await;
+
+        // 1. Query passes immediately without hold
+        let req_q = json_req(
+            &f,
+            "POST",
+            "/discord/graphql",
+            br#"{"query":"query { viewer { login } }"}"#,
+        );
+        let (p, _) = f.send(req_q).await.unwrap();
+        assert_eq!(p.status.as_u16(), 200);
+        assert_eq!(f.held_ids().len(), 0);
+
+        // 2. mergePullRequest with misleading operationName is held and released on approve
+        let req_merge = json_req(
+            &f,
+            "POST",
+            "/discord/graphql",
+            br#"{"operationName":"GetViewer","query":"mutation GetViewer { mergePullRequest(input: {}) { clientMutationId } }"}"#,
+        );
+        let (p, _) = f.approved(req_merge).await;
+        assert_eq!(p.status.as_u16(), 200);
+
+        // 3. Unparseable GraphQL fails closed to Hold
+        let req_bad = json_req(
+            &f,
+            "POST",
+            "/discord/graphql",
+            br#"{"query":"mutation { broken((("}"#,
+        );
+        let (p, _) = f.approved(req_bad).await;
+        assert_eq!(p.status.as_u16(), 200);
+    }
+
+    #[tokio::test]
+    async fn non_predicate_allow_route_streams_without_body_inspection() {
+        let (mock, f) = setup_phase1().await;
+        let snap = f.app.policy.current().unwrap().snap;
+        assert!(!snap.needs_body_inspection(
+            "muse-pilot",
+            "discord",
+            "POST",
+            "/repos/o/r/issues/1/comments",
+        ));
+
+        // Streamed body without content-length arrives intact at upstream
+        let chunks = vec![
+            Ok::<_, io::Error>(Bytes::from_static(br#"{"content":"#)),
+            Ok::<_, io::Error>(Bytes::from_static(br#""streamed"}"#)),
+        ];
+        let stream_body = Body::from_stream(futures_util::stream::iter(chunks));
+        let req = f
+            .builder(&f.key, "POST", "/discord/repos/o/r/issues/1/comments")
+            .header("content-type", "application/json")
+            .header("transfer-encoding", "chunked")
+            .body(stream_body)
+            .unwrap();
+        let (p, _) = f.send(req).await.unwrap();
+        assert_eq!(p.status.as_u16(), 200);
+        assert_eq!(f.held_ids().len(), 0);
+        let reqs = mock.reqs.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(
+            reqs[0].body,
+            Bytes::from_static(br#"{"content":"streamed"}"#)
+        );
+    }
+}

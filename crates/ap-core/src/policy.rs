@@ -3,8 +3,9 @@
 //! The snapshot answers one question: may this identity make this request on this route?
 //! Reloading is the caller's job (ap-proxy stats the file and swaps in a new snapshot).
 
-use crate::config::{Config, Decision, Grant, Route};
+use crate::config::{BodyOp, BodyPredicate, Config, Decision, Grant, Route};
 use crate::error::Code;
+use graphql_parser::query::{parse_query, Definition, OperationDefinition, Selection};
 use std::collections::{BTreeMap, HashMap};
 
 /// What a matching grant does with a request.
@@ -14,26 +15,32 @@ pub enum Verdict {
     Hold,
 }
 
-/// Whole-path segment match. A `*` pattern segment matches exactly one non-empty path segment;
-/// every other segment must be equal. The segment counts must match, so a trailing `/` or a
-/// longer path never matches.
+/// Whole-path segment match, or trailing `/**` prefix subtree match.
+///
+/// A `*` pattern segment matches exactly one non-empty path segment; every other segment must be
+/// equal. A trailing `/**` matches one or more non-empty segments under that prefix (so a
+/// trailing `/` still never matches directly, preserving `hold_shadow`).
 fn pattern_matches(pattern: &str, path: &str) -> bool {
     let (Some(pat), Some(path)) = (pattern.strip_prefix('/'), path.strip_prefix('/')) else {
         return false;
     };
-    let mut p = pat.split('/');
-    let mut s = path.split('/');
-    loop {
-        match (p.next(), s.next()) {
-            (None, None) => return true,
-            (Some(a), Some(b)) => {
-                if b.is_empty() || (a != "*" && a != b) {
-                    return false;
-                }
-            }
-            _ => return false,
+    let psegs: Vec<&str> = pat.split('/').collect();
+    let ssegs: Vec<&str> = path.split('/').collect();
+    if psegs.last() == Some(&"**") {
+        let prefix = &psegs[..psegs.len() - 1];
+        if ssegs.len() <= prefix.len() || ssegs.iter().any(|s| s.is_empty()) {
+            return false;
         }
+        return prefix
+            .iter()
+            .zip(ssegs.iter())
+            .all(|(a, b)| *a == "*" || a == b);
     }
+    psegs.len() == ssegs.len()
+        && psegs
+            .iter()
+            .zip(ssegs.iter())
+            .all(|(a, b)| !b.is_empty() && (*a == "*" || a == b))
 }
 
 /// True when some path that starts with `prefix` also matches `pattern`, or would match it
@@ -45,6 +52,22 @@ pub(crate) fn prefix_overlaps_pattern(prefix: &str, pattern: &str) -> bool {
     let psegs: Vec<&str> = pat.split('/').collect();
     let segs: Vec<&str> = pre.split('/').collect();
     let (last, whole) = segs.split_last().expect("split yields one item");
+    if psegs.last() == Some(&"**") {
+        let p_prefix = &psegs[..psegs.len() - 1];
+        for (i, s) in whole.iter().enumerate() {
+            if i >= p_prefix.len() {
+                return !s.is_empty();
+            }
+            if !((p_prefix[i] == "*" && !s.is_empty()) || p_prefix[i] == *s) {
+                return false;
+            }
+        }
+        if whole.len() < p_prefix.len() {
+            let p = p_prefix[whole.len()];
+            return p == "*" || p.starts_with(last);
+        }
+        return true;
+    }
     for (i, s) in whole.iter().enumerate() {
         match psegs.get(i) {
             Some(&p) if p == "*" && !s.is_empty() || p == *s => {}
@@ -64,18 +87,25 @@ pub(crate) fn patterns_overlap(a: &str, b: &str) -> bool {
     let (Some(a), Some(b)) = (a.strip_prefix('/'), b.strip_prefix('/')) else {
         return true;
     };
-    let trim = |s: &'_ str| -> Vec<String> {
+    let trim = |s: &'_ str| -> (Vec<String>, bool) {
         let mut v: Vec<String> = s.split('/').map(str::to_string).collect();
         if v.len() > 1 && v.last().is_some_and(String::is_empty) {
             v.pop();
         }
-        v
+        let wild = v.last().is_some_and(|last| last == "**");
+        if wild {
+            v.pop();
+        }
+        (v, wild)
     };
-    let (x, y) = (trim(a), trim(b));
-    x.len() == y.len()
-        && x.iter()
-            .zip(&y)
-            .all(|(p, q)| p == q || p == "*" || q == "*")
+    let ((x, x_wild), (y, y_wild)) = (trim(a), trim(b));
+    let seg_match = |p: &str, q: &str| p == q || p == "*" || q == "*";
+    match (x_wild, y_wild) {
+        (false, false) => x.len() == y.len() && x.iter().zip(&y).all(|(p, q)| seg_match(p, q)),
+        (true, false) => y.len() > x.len() && x.iter().zip(&y).all(|(p, q)| seg_match(p, q)),
+        (false, true) => x.len() > y.len() && x.iter().zip(&y).all(|(p, q)| seg_match(p, q)),
+        (true, true) => x.iter().zip(&y).all(|(p, q)| seg_match(p, q)),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -123,16 +153,48 @@ impl Snapshot {
         self.routes.get(name)
     }
 
-    /// Passthrough decision: `Hold` when a hold grant matches (hold beats allow), `Allow` when
-    /// only allow grants match. A grant matches on a `paths` prefix or a `path_patterns` entry
-    /// matched against the whole path. Errors follow `evaluate`: `policy_empty` without grants,
-    /// `policy_denied` when none matches. `evaluate` itself is unchanged.
+    /// True when any grant for `(identity, route, method, path)` requires body inspection
+    /// (body predicates or GraphQL mutation classification). Used to preserve zero-copy streaming
+    /// for all other requests.
+    pub fn needs_body_inspection(
+        &self,
+        identity: &str,
+        route: &str,
+        method: &str,
+        path: &str,
+    ) -> bool {
+        let Some(grants) = self.grants.get(identity) else {
+            return false;
+        };
+        grants.iter().any(|g| {
+            g.route == route
+                && g.methods.iter().any(|m| m == method)
+                && (!g.body_predicates.is_empty() || !g.graphql_mutations.is_empty())
+                && (g.paths.iter().any(|p| path.starts_with(p.as_str()))
+                    || g.path_patterns.iter().any(|p| pattern_matches(p, path)))
+        })
+    }
+
+    /// Passthrough decision without body bytes (preserved for callers and tests without bodies).
     pub fn evaluate_verdict(
         &self,
         identity: &str,
         route: &str,
         method: &str,
         path: &str,
+    ) -> Result<Verdict, Code> {
+        self.evaluate_verdict_with_body(identity, route, method, path, None)
+    }
+
+    /// Passthrough decision with optional buffered request body for body-predicate and GraphQL
+    /// AST classification. Any body/GraphQL parse or evaluation error fails closed to `Hold`.
+    pub fn evaluate_verdict_with_body(
+        &self,
+        identity: &str,
+        route: &str,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
     ) -> Result<Verdict, Code> {
         let grants = match self.grants.get(identity) {
             Some(g) if !g.is_empty() => g,
@@ -156,6 +218,26 @@ impl Snapshot {
                 || g.path_patterns.iter().any(|p| pattern_matches(p, path));
             if !hit {
                 continue;
+            }
+            if !g.body_predicates.is_empty() {
+                let Some(bytes) = body else {
+                    return Ok(Verdict::Hold);
+                };
+                match eval_body_predicates(&g.body_predicates, bytes) {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(()) => return Ok(Verdict::Hold),
+                }
+            }
+            if !g.graphql_mutations.is_empty() {
+                let Some(bytes) = body else {
+                    return Ok(Verdict::Hold);
+                };
+                match eval_graphql_grant(g.decision, &g.graphql_mutations, bytes) {
+                    GraphQlOutcome::Match => {}
+                    GraphQlOutcome::NoMatch => continue,
+                    GraphQlOutcome::FailClosedHold => return Ok(Verdict::Hold),
+                }
             }
             match g.decision {
                 Decision::Hold => return Ok(Verdict::Hold),
@@ -200,6 +282,133 @@ impl Snapshot {
         } else {
             Err(Code::PolicyDenied)
         }
+    }
+}
+
+/// Evaluate all JSON-pointer predicates against `bytes`.
+/// Returns `Err(())` on malformed JSON or non-scalar `eq` targets (caller must fail closed to `Hold`).
+fn eval_body_predicates(preds: &[BodyPredicate], bytes: &[u8]) -> Result<bool, ()> {
+    let doc: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| ())?;
+    for pred in preds {
+        let resolved = doc.pointer(&pred.pointer);
+        match pred.op {
+            BodyOp::Exists => {
+                if resolved.is_none() {
+                    return Ok(false);
+                }
+            }
+            BodyOp::Eq => {
+                let expected = pred.value.as_deref().ok_or(())?;
+                match resolved {
+                    None => return Ok(false),
+                    Some(serde_json::Value::String(s)) => {
+                        if s != expected {
+                            return Ok(false);
+                        }
+                    }
+                    Some(serde_json::Value::Number(n)) => {
+                        if n.to_string() != expected {
+                            return Ok(false);
+                        }
+                    }
+                    Some(serde_json::Value::Bool(b)) => {
+                        if b.to_string() != expected {
+                            return Ok(false);
+                        }
+                    }
+                    Some(serde_json::Value::Null) => {
+                        if expected != "null" {
+                            return Ok(false);
+                        }
+                    }
+                    Some(serde_json::Value::Array(_) | serde_json::Value::Object(_)) => {
+                        return Err(());
+                    }
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+enum GraphQlOutcome {
+    Match,
+    NoMatch,
+    FailClosedHold,
+}
+
+enum GraphQlOp<'a> {
+    Query,
+    Mutation(Vec<&'a str>),
+}
+
+/// Parse `{"query": "..."}` and classify by the AST root selection fields of a single operation.
+/// Caller-supplied `operationName` is ignored. Any parse error, multiple operations, subscription,
+/// or fragment spread at root fails closed.
+fn classify_graphql<'a>(query_src: &'a str) -> Result<GraphQlOp<'a>, ()> {
+    let doc = parse_query::<&str>(query_src).map_err(|_| ())?;
+    let mut ops = doc.definitions.iter().filter_map(|d| match d {
+        Definition::Operation(op) => Some(op),
+        Definition::Fragment(_) => None,
+    });
+    let op = ops.next().ok_or(())?;
+    if ops.next().is_some() {
+        return Err(());
+    }
+    match op {
+        OperationDefinition::Query(_) | OperationDefinition::SelectionSet(_) => {
+            Ok(GraphQlOp::Query)
+        }
+        OperationDefinition::Subscription(_) => Err(()),
+        OperationDefinition::Mutation(m) => {
+            let mut fields = Vec::with_capacity(m.selection_set.items.len());
+            for sel in &m.selection_set.items {
+                match sel {
+                    Selection::Field(f) => fields.push(f.name),
+                    Selection::FragmentSpread(_) | Selection::InlineFragment(_) => {
+                        return Err(());
+                    }
+                }
+            }
+            if fields.is_empty() {
+                return Err(());
+            }
+            Ok(GraphQlOp::Mutation(fields))
+        }
+    }
+}
+
+fn eval_graphql_grant(decision: Decision, configured: &[String], bytes: &[u8]) -> GraphQlOutcome {
+    let Ok(body) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return GraphQlOutcome::FailClosedHold;
+    };
+    let Some(query_str) = body.get("query").and_then(|q| q.as_str()) else {
+        return GraphQlOutcome::FailClosedHold;
+    };
+    let Ok(op) = classify_graphql(query_str) else {
+        return GraphQlOutcome::FailClosedHold;
+    };
+    match op {
+        GraphQlOp::Query => match decision {
+            Decision::Hold => GraphQlOutcome::NoMatch,
+            Decision::Allow => GraphQlOutcome::Match,
+        },
+        GraphQlOp::Mutation(fields) => match decision {
+            Decision::Hold => {
+                if fields.iter().any(|f| configured.iter().any(|c| c == f)) {
+                    GraphQlOutcome::Match
+                } else {
+                    GraphQlOutcome::NoMatch
+                }
+            }
+            Decision::Allow => {
+                if fields.iter().all(|f| configured.iter().any(|c| c == f)) {
+                    GraphQlOutcome::Match
+                } else {
+                    GraphQlOutcome::FailClosedHold
+                }
+            }
+        },
     }
 }
 
@@ -476,5 +685,317 @@ mod tests {
         let s = snapshot();
         assert_eq!(s.route(RT).unwrap().host, "runtime.us-east-1.kiro.dev");
         assert!(s.route("missing").is_none());
+    }
+
+    #[test]
+    fn trailing_double_star_matches_subtree_and_shadows_trailing_slash() {
+        let cfg = crate::config::load(
+            r#"
+version = 1
+[listen]
+proxy = "127.0.0.1:8443"
+[limits]
+max_body_bytes = 65536
+[passthrough]
+public_authority = "gate.example.test"
+[[identity]]
+name = "muse"
+caller_key_sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+[[route]]
+name = "github"
+mode = "passthrough"
+host = "api.github.com"
+[[grant]]
+identity = "muse"
+route = "github"
+methods = ["GET"]
+paths = ["/repos/"]
+[[grant]]
+identity = "muse"
+route = "github"
+methods = ["DELETE"]
+path_patterns = ["/repos/*/*/git/refs/**"]
+decision = "hold"
+"#,
+        )
+        .unwrap();
+        let snap = Snapshot::from_config(&cfg);
+        assert_eq!(
+            snap.evaluate_verdict("muse", "github", "DELETE", "/repos/o/r/git/refs/heads/main"),
+            Ok(Verdict::Hold)
+        );
+        assert_eq!(
+            snap.evaluate_verdict("muse", "github", "DELETE", "/repos/o/r/git/refs/tags/v1"),
+            Ok(Verdict::Hold)
+        );
+        // Exact prefix without child segment is not matched
+        assert_eq!(
+            snap.evaluate_verdict("muse", "github", "DELETE", "/repos/o/r/git/refs"),
+            Err(Code::PolicyDenied)
+        );
+        // Trailing slash of a held path is denied by hold_shadow
+        assert_eq!(
+            snap.evaluate_verdict(
+                "muse",
+                "github",
+                "DELETE",
+                "/repos/o/r/git/refs/heads/main/"
+            ),
+            Err(Code::PolicyDenied)
+        );
+    }
+
+    #[test]
+    fn body_predicate_eq_exists_and_fail_closed_hold() {
+        let cfg = crate::config::load(
+            r#"
+version = 1
+[listen]
+proxy = "127.0.0.1:8443"
+[limits]
+max_body_bytes = 65536
+[passthrough]
+public_authority = "gate.example.test"
+[[identity]]
+name = "muse"
+caller_key_sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+[[route]]
+name = "github"
+mode = "passthrough"
+host = "api.github.com"
+[[grant]]
+identity = "muse"
+route = "github"
+methods = ["GET"]
+paths = ["/repos/"]
+[[grant]]
+identity = "muse"
+route = "github"
+methods = ["PATCH"]
+path_patterns = ["/repos/*/*/issues/*"]
+decision = "allow"
+[[grant]]
+identity = "muse"
+route = "github"
+methods = ["PATCH"]
+path_patterns = ["/repos/*/*/issues/*"]
+decision = "hold"
+body_predicates = [{ pointer = "/state", op = "eq", value = "closed" }]
+[[grant]]
+identity = "muse"
+route = "github"
+methods = ["POST"]
+path_patterns = ["/repos/*/*/check"]
+decision = "hold"
+body_predicates = [{ pointer = "/force", op = "exists" }]
+"#,
+        )
+        .unwrap();
+        let snap = Snapshot::from_config(&cfg);
+
+        // No body inspection needed for GET /repos/o/r/issues/1
+        assert!(!snap.needs_body_inspection("muse", "github", "GET", "/repos/o/r/issues/1"));
+        assert!(snap.needs_body_inspection("muse", "github", "PATCH", "/repos/o/r/issues/1"));
+
+        // Non-closing PATCH -> Allow
+        assert_eq!(
+            snap.evaluate_verdict_with_body(
+                "muse",
+                "github",
+                "PATCH",
+                "/repos/o/r/issues/1",
+                Some(br#"{"title":"fix typo"}"#),
+            ),
+            Ok(Verdict::Allow)
+        );
+        // Closing PATCH -> Hold
+        assert_eq!(
+            snap.evaluate_verdict_with_body(
+                "muse",
+                "github",
+                "PATCH",
+                "/repos/o/r/issues/1",
+                Some(br#"{"state":"closed"}"#),
+            ),
+            Ok(Verdict::Hold)
+        );
+        // Malformed JSON -> fail-closed Hold
+        assert_eq!(
+            snap.evaluate_verdict_with_body(
+                "muse",
+                "github",
+                "PATCH",
+                "/repos/o/r/issues/1",
+                Some(b"{not-json"),
+            ),
+            Ok(Verdict::Hold)
+        );
+        // Non-scalar for eq (object/array) -> fail-closed Hold
+        assert_eq!(
+            snap.evaluate_verdict_with_body(
+                "muse",
+                "github",
+                "PATCH",
+                "/repos/o/r/issues/1",
+                Some(br#"{"state":{"nested":true}}"#),
+            ),
+            Ok(Verdict::Hold)
+        );
+        // Missing body -> fail-closed Hold
+        assert_eq!(
+            snap.evaluate_verdict_with_body("muse", "github", "PATCH", "/repos/o/r/issues/1", None),
+            Ok(Verdict::Hold)
+        );
+        // exists predicate
+        assert_eq!(
+            snap.evaluate_verdict_with_body(
+                "muse",
+                "github",
+                "POST",
+                "/repos/o/r/check",
+                Some(br#"{"force":false}"#),
+            ),
+            Ok(Verdict::Hold)
+        );
+        assert_eq!(
+            snap.evaluate_verdict_with_body(
+                "muse",
+                "github",
+                "POST",
+                "/repos/o/r/check",
+                Some(br#"{"other":1}"#),
+            ),
+            Err(Code::PolicyDenied)
+        );
+    }
+
+    #[test]
+    fn graphql_ast_classification_ignores_operation_name_and_fails_closed() {
+        let cfg = crate::config::load(
+            r#"
+version = 1
+[listen]
+proxy = "127.0.0.1:8443"
+[limits]
+max_body_bytes = 65536
+[passthrough]
+public_authority = "gate.example.test"
+[[identity]]
+name = "muse"
+caller_key_sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+[[route]]
+name = "github"
+mode = "passthrough"
+host = "api.github.com"
+[[grant]]
+identity = "muse"
+route = "github"
+methods = ["POST"]
+path_patterns = ["/graphql"]
+decision = "allow"
+graphql_mutations = ["addProjectV2ItemById", "updateProjectV2ItemFieldValue"]
+[[grant]]
+identity = "muse"
+route = "github"
+methods = ["POST"]
+path_patterns = ["/graphql"]
+decision = "hold"
+graphql_mutations = ["mergePullRequest"]
+"#,
+        )
+        .unwrap();
+        let snap = Snapshot::from_config(&cfg);
+        assert!(snap.needs_body_inspection("muse", "github", "POST", "/graphql"));
+
+        // Query operation -> Allow (not misclassified as mutation)
+        assert_eq!(
+            snap.evaluate_verdict_with_body(
+                "muse",
+                "github",
+                "POST",
+                "/graphql",
+                Some(br#"{"query":"query { viewer { login } }"}"#),
+            ),
+            Ok(Verdict::Allow)
+        );
+        // Shorthand query -> Allow
+        assert_eq!(
+            snap.evaluate_verdict_with_body(
+                "muse",
+                "github",
+                "POST",
+                "/graphql",
+                Some(br#"{"query":"{ viewer { login } }"}"#),
+            ),
+            Ok(Verdict::Allow)
+        );
+        // Allow-listed mutation -> Allow
+        assert_eq!(
+            snap.evaluate_verdict_with_body(
+                "muse",
+                "github",
+                "POST",
+                "/graphql",
+                Some(
+                    br#"{"query":"mutation { addProjectV2ItemById(input: {}) { item { id } } }"}"#
+                ),
+            ),
+            Ok(Verdict::Allow)
+        );
+        // mergePullRequest with misleading operationName -> Hold
+        assert_eq!(
+            snap.evaluate_verdict_with_body(
+                "muse",
+                "github",
+                "POST",
+                "/graphql",
+                Some(br#"{"operationName":"GetViewer","query":"mutation GetViewer { mergePullRequest(input: {}) { clientMutationId } }"}"#),
+            ),
+            Ok(Verdict::Hold)
+        );
+        // Aliased mergePullRequest with absent operationName -> Hold
+        assert_eq!(
+            snap.evaluate_verdict_with_body(
+                "muse",
+                "github",
+                "POST",
+                "/graphql",
+                Some(br#"{"query":"mutation { harmless: mergePullRequest(input: {}) { clientMutationId } }"}"#),
+            ),
+            Ok(Verdict::Hold)
+        );
+        // Unlisted mutation -> fail-closed Hold
+        assert_eq!(
+            snap.evaluate_verdict_with_body(
+                "muse",
+                "github",
+                "POST",
+                "/graphql",
+                Some(br#"{"query":"mutation { deleteIssue(input: {}) { clientMutationId } }"}"#),
+            ),
+            Ok(Verdict::Hold)
+        );
+        // Unparseable GraphQL -> fail-closed Hold
+        assert_eq!(
+            snap.evaluate_verdict_with_body(
+                "muse",
+                "github",
+                "POST",
+                "/graphql",
+                Some(br#"{"query":"mutation { broken((("}"#),
+            ),
+            Ok(Verdict::Hold)
+        );
+        // Multiple operations in one document -> fail-closed Hold
+        assert_eq!(
+            snap.evaluate_verdict_with_body(
+                "muse",
+                "github",
+                "POST",
+                "/graphql",
+                Some(br#"{"operationName":"Q","query":"query Q { viewer { login } } mutation M { mergePullRequest(input: {}) { clientMutationId } }"}"#),
+            ),
+            Ok(Verdict::Hold)
+        );
     }
 }

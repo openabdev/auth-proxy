@@ -567,6 +567,24 @@ pub struct Credential {
     pub routes: Vec<String>,
 }
 
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BodyOp {
+    Eq,
+    Exists,
+}
+
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct BodyPredicate {
+    /// RFC 6901 JSON Pointer string (`""` or starting with `/`).
+    pub pointer: String,
+    pub op: BodyOp,
+    /// Required iff `op == Eq`; forbidden when `op == Exists`.
+    #[serde(default)]
+    pub value: Option<String>,
+}
+
 #[derive(Debug, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct Grant {
@@ -579,8 +597,9 @@ pub struct Grant {
     /// Prefix paths. At least one of `paths` and `path_patterns` is required.
     #[serde(default)]
     pub paths: Vec<String>,
-    /// Whole-path segment patterns (`/a/*/b`): a segment is a literal or `*` for exactly one
-    /// non-empty segment. Passthrough routes only. Required for `hold`.
+    /// Whole-path segment patterns (`/a/*/b`), or prefix subtree ending with `/**`
+    /// (`/a/*/b/**`). A segment is a literal or `*` for exactly one non-empty segment.
+    /// Passthrough routes only. Required for `hold`.
     #[serde(default)]
     pub path_patterns: Vec<String>,
     #[serde(default)]
@@ -588,6 +607,12 @@ pub struct Grant {
     /// `allow` (default) or `hold` (passthrough routes, `path_patterns` only).
     #[serde(default)]
     pub decision: Decision,
+    /// Optional JSON-pointer body predicates (passthrough routes only; all must match).
+    #[serde(default)]
+    pub body_predicates: Vec<BodyPredicate>,
+    /// Optional GraphQL mutation root selection field names (passthrough `POST` only).
+    #[serde(default)]
+    pub graphql_mutations: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -723,8 +748,9 @@ fn valid_prefix_path(p: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// A whole-path pattern: `/`, then one or more segments, each a literal or `*`. No `%`, no
-/// empty segment (so no `//` and no trailing `/`), no dot segment, and `*` only as a full segment.
+/// A whole-path pattern: `/`, then one or more segments, each a literal or `*`, optionally
+/// ending with a single trailing `/**` segment. No `%`, no empty segment (so no `//` and no
+/// trailing `/`), no dot segment, and `*`/`**` only as full segments.
 fn valid_path_pattern(p: &str) -> Result<(), &'static str> {
     if !p.starts_with('/') {
         return Err("must start with /");
@@ -732,14 +758,19 @@ fn valid_path_pattern(p: &str) -> Result<(), &'static str> {
     if p.contains('%') {
         return Err("must not contain %");
     }
-    for seg in p[1..].split('/') {
+    let segs: Vec<&str> = p[1..].split('/').collect();
+    for (i, &seg) in segs.iter().enumerate() {
         if seg.is_empty() {
             return Err("must not contain an empty segment");
         }
         if seg == "." || seg == ".." {
             return Err("must not contain a dot segment");
         }
-        if seg.contains('*') && seg != "*" {
+        if seg == "**" {
+            if i + 1 != segs.len() {
+                return Err("** is only allowed as the trailing segment");
+            }
+        } else if seg.contains('*') && seg != "*" {
             return Err("* is only allowed as a whole segment");
         }
         if !seg.bytes().all(|b| b.is_ascii_graphic()) {
@@ -747,6 +778,56 @@ fn valid_path_pattern(p: &str) -> Result<(), &'static str> {
         }
     }
     Ok(())
+}
+
+/// Validate an RFC 6901 JSON Pointer string: either `""` or starts with `/`, with valid `~0`/`~1`
+/// escapes only.
+fn valid_json_pointer(p: &str) -> Result<(), &'static str> {
+    if p.is_empty() {
+        return Ok(());
+    }
+    if !p.starts_with('/') {
+        return Err("must be empty or start with /");
+    }
+    let bytes = p.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'~' {
+            match bytes.get(i + 1) {
+                Some(b'0' | b'1') => i += 2,
+                _ => return Err("invalid ~ escape in JSON pointer (only ~0 and ~1 allowed)"),
+            }
+        } else {
+            i += 1;
+        }
+    }
+    Ok(())
+}
+
+/// True when two RFC 6901 JSON pointers address the same value or one is a prefix of the other.
+fn json_pointers_overlap(a: &str, b: &str) -> bool {
+    if a == b || a.is_empty() || b.is_empty() {
+        return true;
+    }
+    (b.starts_with(a) && b.as_bytes().get(a.len()) == Some(&b'/'))
+        || (a.starts_with(b) && a.as_bytes().get(b.len()) == Some(&b'/'))
+}
+
+fn grants_paths_overlap(a: &Grant, b: &Grant) -> bool {
+    let prefix_overlaps = |p1: &str, p2: &str| p1.starts_with(p2) || p2.starts_with(p1);
+    a.paths.iter().any(|ap| {
+        b.paths.iter().any(|bp| prefix_overlaps(ap, bp))
+            || b.path_patterns
+                .iter()
+                .any(|bp| crate::policy::prefix_overlaps_pattern(ap, bp))
+    }) || a.path_patterns.iter().any(|ap| {
+        b.paths
+            .iter()
+            .any(|bp| crate::policy::prefix_overlaps_pattern(bp, ap))
+            || b.path_patterns
+                .iter()
+                .any(|bp| crate::policy::patterns_overlap(ap, bp))
+    })
 }
 
 /// `http(s)://host[:port][/path]` with no userinfo, query, fragment or whitespace.
@@ -1301,7 +1382,11 @@ impl Config {
         // route and method. Hold wins when both match, but a spelling of the held resource that
         // the pattern does not claim (a trailing `/`, a path parameter) would still reach the
         // allow grant, so the overlap is refused instead of relied on.
-        for h in self.grants.iter().filter(|g| g.decision == Decision::Hold) {
+        for h in self.grants.iter().filter(|g| {
+            g.decision == Decision::Hold
+                && g.body_predicates.is_empty()
+                && g.graphql_mutations.is_empty()
+        }) {
             for a in self.grants.iter().filter(|g| {
                 g.decision == Decision::Allow
                     && g.identity == h.identity
@@ -1322,6 +1407,43 @@ impl Config {
                         return Err(invalid(format!(
                             "grant for identity {:?} on route {:?}: allow path {:?} overlaps hold pattern {:?} for the same method; an allow grant must not cover a held resource",
                             a.identity, a.route, ap, hp
+                        )));
+                    }
+                }
+            }
+        }
+        // Duplicate/overlapping body pointer rules or GraphQL mutation rules on the same
+        // (identity, route, method) and overlapping paths/patterns are rejected at config load.
+        for (i, g1) in self.grants.iter().enumerate() {
+            for g2 in &self.grants[i + 1..] {
+                if g1.identity != g2.identity
+                    || g1.route != g2.route
+                    || !g1.methods.iter().any(|m| g2.methods.contains(m))
+                    || !grants_paths_overlap(g1, g2)
+                {
+                    continue;
+                }
+                if !g1.body_predicates.is_empty() && !g2.body_predicates.is_empty() {
+                    for p1 in &g1.body_predicates {
+                        for p2 in &g2.body_predicates {
+                            if json_pointers_overlap(&p1.pointer, &p2.pointer) {
+                                return Err(invalid(format!(
+                                    "grant for identity {:?} on route {:?}: overlapping body_predicates {:?} and {:?} on overlapping method/path",
+                                    g1.identity, g1.route, p1.pointer, p2.pointer
+                                )));
+                            }
+                        }
+                    }
+                }
+                if !g1.graphql_mutations.is_empty() && !g2.graphql_mutations.is_empty() {
+                    if let Some(dup) = g1
+                        .graphql_mutations
+                        .iter()
+                        .find(|m| g2.graphql_mutations.contains(m))
+                    {
+                        return Err(invalid(format!(
+                            "grant for identity {:?} on route {:?}: overlapping graphql_mutations entry {:?} on overlapping path",
+                            g1.identity, g1.route, dup
                         )));
                     }
                 }
@@ -1383,6 +1505,16 @@ impl Config {
                         "grant path_patterns are only valid on passthrough routes",
                     ));
                 }
+                if !g.body_predicates.is_empty() {
+                    return Err(invalid(
+                        "grant body_predicates are only valid on passthrough routes",
+                    ));
+                }
+                if !g.graphql_mutations.is_empty() {
+                    return Err(invalid(
+                        "grant graphql_mutations are only valid on passthrough routes",
+                    ));
+                }
             }
             if on_passthrough && !route_hosts.contains_key(g.route.as_str()) {
                 return Err(invalid(format!("grant names unknown route {:?}", g.route)));
@@ -1423,6 +1555,51 @@ impl Config {
                     return Err(invalid(format!(
                         "grant aws_target {t:?} must be a non-empty token"
                     )));
+                }
+            }
+            for (idx, bp) in g.body_predicates.iter().enumerate() {
+                valid_json_pointer(&bp.pointer).map_err(|why| {
+                    invalid(format!("grant body_predicate {:?}: {why}", bp.pointer))
+                })?;
+                match bp.op {
+                    BodyOp::Eq if bp.value.is_none() => {
+                        return Err(invalid(format!(
+                            "grant body_predicate {:?} with op \"eq\" requires a value",
+                            bp.pointer
+                        )));
+                    }
+                    BodyOp::Exists if bp.value.is_some() => {
+                        return Err(invalid(format!(
+                            "grant body_predicate {:?} with op \"exists\" must not set a value",
+                            bp.pointer
+                        )));
+                    }
+                    _ => {}
+                }
+                for other in &g.body_predicates[idx + 1..] {
+                    if json_pointers_overlap(&bp.pointer, &other.pointer) {
+                        return Err(invalid(format!(
+                            "grant has overlapping body_predicates {:?} and {:?}",
+                            bp.pointer, other.pointer
+                        )));
+                    }
+                }
+            }
+            if !g.graphql_mutations.is_empty() {
+                if g.methods != ["POST"] {
+                    return Err(invalid(
+                        "grant with graphql_mutations must have methods = [\"POST\"]",
+                    ));
+                }
+                for m in &g.graphql_mutations {
+                    let ok = !m.is_empty()
+                        && m.len() <= 128
+                        && m.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+                    if !ok {
+                        return Err(invalid(format!(
+                            "grant graphql_mutations entry {m:?} must be a valid GraphQL identifier"
+                        )));
+                    }
                 }
             }
         }
@@ -2915,5 +3092,148 @@ paths = ["/api/v10/channels/", "/api/v10/users/@me"]
         assert!(cfg.is_passthrough_only());
         assert!(cfg.probe.enabled);
         assert_eq!(cfg.grants[0].methods, vec!["GET".to_string()]);
+    }
+
+    #[test]
+    fn trailing_double_star_path_pattern_validation() {
+        let ok = r#"
+version = 1
+[listen]
+proxy = "127.0.0.1:8443"
+[limits]
+max_body_bytes = 65536
+[passthrough]
+public_authority = "gate.example.test"
+[[identity]]
+name = "muse"
+caller_key_sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+[[route]]
+name = "github"
+mode = "passthrough"
+host = "api.github.com"
+[[grant]]
+identity = "muse"
+route = "github"
+methods = ["DELETE"]
+path_patterns = ["/repos/*/*/git/refs/**"]
+decision = "hold"
+"#;
+        assert!(load(ok).is_ok());
+
+        let mid_wild = ok.replace("/repos/*/*/git/refs/**", "/repos/**/git/refs");
+        assert!(load(&mid_wild).is_err());
+
+        let attached_wild = ok.replace("/repos/*/*/git/refs/**", "/repos/*/*/git/refs**");
+        assert!(load(&attached_wild).is_err());
+    }
+
+    #[test]
+    fn body_predicate_validation_and_overlap_rules() {
+        let valid = r#"
+version = 1
+[listen]
+proxy = "127.0.0.1:8443"
+[limits]
+max_body_bytes = 65536
+[passthrough]
+public_authority = "gate.example.test"
+[[identity]]
+name = "muse"
+caller_key_sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+[[route]]
+name = "github"
+mode = "passthrough"
+host = "api.github.com"
+[[grant]]
+identity = "muse"
+route = "github"
+methods = ["PATCH"]
+path_patterns = ["/repos/*/*/issues/*"]
+decision = "allow"
+[[grant]]
+identity = "muse"
+route = "github"
+methods = ["PATCH"]
+path_patterns = ["/repos/*/*/issues/*"]
+decision = "hold"
+body_predicates = [{ pointer = "/state", op = "eq", value = "closed" }]
+"#;
+        assert!(load(valid).is_ok());
+
+        // eq without value -> rejected
+        let missing_val = valid.replace(r#", value = "closed""#, "");
+        assert!(load(&missing_val).is_err());
+
+        // exists with value -> rejected
+        let exists_with_val = valid.replace(r#"op = "eq""#, r#"op = "exists""#);
+        assert!(load(&exists_with_val).is_err());
+
+        // invalid JSON pointer -> rejected
+        let bad_ptr = valid.replace(r#"pointer = "/state""#, r#"pointer = "state""#);
+        assert!(load(&bad_ptr).is_err());
+
+        // invalid ~ escape -> rejected
+        let bad_esc = valid.replace(r#"pointer = "/state""#, r#"pointer = "/a~2b""#);
+        assert!(load(&bad_esc).is_err());
+
+        // overlapping pointers across two grants on same method+path -> rejected
+        let dup_across = format!(
+            r#"{valid}
+[[grant]]
+identity = "muse"
+route = "github"
+methods = ["PATCH"]
+path_patterns = ["/repos/*/*/issues/*"]
+decision = "hold"
+body_predicates = [{{ pointer = "/state/reason", op = "exists" }}]
+"#
+        );
+        assert!(load(&dup_across).is_err());
+    }
+
+    #[test]
+    fn graphql_mutations_validation_and_overlap_rules() {
+        let valid = r#"
+version = 1
+[listen]
+proxy = "127.0.0.1:8443"
+[limits]
+max_body_bytes = 65536
+[passthrough]
+public_authority = "gate.example.test"
+[[identity]]
+name = "muse"
+caller_key_sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+[[route]]
+name = "github"
+mode = "passthrough"
+host = "api.github.com"
+[[grant]]
+identity = "muse"
+route = "github"
+methods = ["POST"]
+path_patterns = ["/graphql"]
+decision = "allow"
+graphql_mutations = ["addProjectV2ItemById", "updateProjectV2ItemFieldValue"]
+[[grant]]
+identity = "muse"
+route = "github"
+methods = ["POST"]
+path_patterns = ["/graphql"]
+decision = "hold"
+graphql_mutations = ["mergePullRequest"]
+"#;
+        assert!(load(valid).is_ok());
+
+        // non-POST method -> rejected
+        let get_method = valid.replace(r#"methods = ["POST"]"#, r#"methods = ["GET"]"#);
+        assert!(load(&get_method).is_err());
+
+        // overlapping mutation name across grants -> rejected
+        let dup_mut = valid.replace(
+            r#"graphql_mutations = ["mergePullRequest"]"#,
+            r#"graphql_mutations = ["addProjectV2ItemById"]"#,
+        );
+        assert!(load(&dup_mut).is_err());
     }
 }

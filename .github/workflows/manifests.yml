@@ -27,7 +27,7 @@ jobs:
           persist-credentials: false
 
       - name: Install PyYAML
-        run: python3 -m pip install --user pyyaml==6.0.2
+        run: python3 -m pip install --user -r .github/requirements/ci.txt
 
       - name: Kubernetes manifest validator
         run: python3 deploy/k8s/validate_manifests.py

@@ -22,7 +22,7 @@ jobs:
 
       - name: Kubernetes manifest validator and its mutation tests
         run: |
-          python3 -c 'import yaml' 2>/dev/null || python3 -m pip install --user pyyaml==6.0.2
+          python3 -m pip install --user -r .github/requirements/ci.txt
           python3 deploy/k8s/validate_manifests.py
           python3 deploy/k8s/test_validate_manifests.py
 

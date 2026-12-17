@@ -151,6 +151,26 @@ async fn serve(
             .collect(),
         body,
     });
+    if parts.method == hyper::Method::GET
+        && parts.uri.path() == "/repos/enrich-org/enrich-repo/pulls/7"
+    {
+        return Ok(hyper::Response::builder()
+            .status(200)
+            .header("content-type", "application/json")
+            .body(full(
+                r#"{"title":"Ship Phase 2","user":{"login":"pahud"},"head":{"sha":"abc123"}}"#,
+            ))
+            .unwrap());
+    }
+    if parts.method == hyper::Method::GET
+        && parts.uri.path() == "/repos/enrich-org/enrich-repo/commits/abc123/status"
+    {
+        return Ok(hyper::Response::builder()
+            .status(200)
+            .header("content-type", "application/json")
+            .body(full(r#"{"state":"success"}"#))
+            .unwrap());
+    }
     match tail.as_str() {
         "teapot" => Ok(hyper::Response::builder()
             .status(418)
@@ -3419,5 +3439,192 @@ decision = "allow"
             reqs[0].body,
             Bytes::from_static(br#"{"content":"streamed"}"#)
         );
+    }
+}
+
+mod phase2_dry_run_tests {
+    use super::*;
+
+    const DRY_RUN_TAIL: &str = r#"
+[[grant]]
+identity = "muse-pilot"
+route = "discord"
+methods = ["GET"]
+paths = ["/"]
+decision = "allow"
+
+[[grant]]
+identity = "muse-pilot"
+route = "discord"
+methods = ["PUT"]
+path_patterns = ["/repos/*/*/pulls/*/merge"]
+decision = "hold"
+
+[[grant]]
+identity = "muse-pilot"
+route = "discord"
+methods = ["POST"]
+path_patterns = ["/graphql"]
+decision = "allow"
+graphql_mutations = ["addProjectV2ItemById"]
+
+[[grant]]
+identity = "muse-pilot"
+route = "discord"
+methods = ["POST"]
+path_patterns = ["/graphql"]
+decision = "hold"
+graphql_mutations = ["mergePullRequest"]
+"#;
+
+    async fn setup_dry_run(dry_run: bool) -> (Mock, Ht) {
+        let mock = Mock::start().await;
+        let opts = Opts {
+            tail: DRY_RUN_TAIL.to_string(),
+            route_extra: if dry_run {
+                "dry_run = true\n".to_string()
+            } else {
+                String::new()
+            },
+            ..Opts::default()
+        };
+        let f = Ht::with("phase2_dry_run", &mock.up, opts).await;
+        (mock, f)
+    }
+
+    async fn wait_for_would_hold_lines(f: &Ht, expected: usize) -> Vec<serde_json::Value> {
+        for _ in 0..50 {
+            let text = String::from_utf8_lossy(&f.audit.lock().unwrap()).into_owned();
+            let found: Vec<serde_json::Value> = text
+                .lines()
+                .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+                .filter(|v| v.get("event").and_then(|e| e.as_str()) == Some("would_hold"))
+                .collect();
+            if found.len() >= expected {
+                return found;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("timed out waiting for {expected} would_hold audit lines");
+    }
+
+    #[tokio::test]
+    async fn dry_run_rest_merge_forwards_and_emits_enriched_would_hold_without_leaking_auth() {
+        let (mock, f) = setup_dry_run(true).await;
+
+        let mut req = f
+            .builder(
+                &f.key,
+                "PUT",
+                "/discord/repos/enrich-org/enrich-repo/pulls/7/merge",
+            )
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"commit_title":"Merge PR #7"}"#))
+            .unwrap();
+        req.headers_mut().insert(
+            "authorization",
+            "Bearer ghp_super_secret_token_12345".parse().unwrap(),
+        );
+        let (p, _) = f.send(req).await.unwrap();
+        assert_eq!(p.status.as_u16(), 200);
+        assert_eq!(f.held_ids().len(), 0);
+
+        // Upstream received the forwarded PUT merge request intact
+        let recorded = mock.recorded();
+        assert!(recorded
+            .iter()
+            .any(|r| r.method == "PUT" && r.uri == "/repos/enrich-org/enrich-repo/pulls/7/merge"));
+
+        let events = wait_for_would_hold_lines(&f, 1).await;
+        assert_eq!(events.len(), 1);
+        let ev = &events[0];
+        assert_eq!(ev["event"], "would_hold");
+        assert_eq!(ev["dry_run"], true);
+        assert_eq!(ev["would_be_decision"], "hold");
+        assert_eq!(ev["action_class"], "github.pull_request.merge");
+        assert_eq!(ev["org_repo"], "enrich-org/enrich-repo");
+        assert_eq!(ev["pr_number"], 7);
+        assert_eq!(ev["pr_title"], "Ship Phase 2");
+        assert_eq!(ev["pr_author"], "pahud");
+        assert_eq!(ev["ci_state"], "success");
+
+        // Credentials / auth headers never reach any audit record
+        let audit_text = String::from_utf8_lossy(&f.audit.lock().unwrap()).into_owned();
+        assert!(!audit_text.contains("ghp_super_secret_token_12345"));
+    }
+
+    #[tokio::test]
+    async fn dry_run_enrichment_failure_degrades_to_sparser_event_never_drops() {
+        let (_mock, f) = setup_dry_run(true).await;
+
+        let req = f
+            .builder(&f.key, "PUT", "/discord/repos/other/repo/pulls/9/merge")
+            .body(Body::empty())
+            .unwrap();
+        let (p, _) = f.send(req).await.unwrap();
+        assert_eq!(p.status.as_u16(), 200);
+
+        let events = wait_for_would_hold_lines(&f, 1).await;
+        assert_eq!(events.len(), 1);
+        let ev = &events[0];
+        assert_eq!(ev["action_class"], "github.pull_request.merge");
+        assert_eq!(ev["org_repo"], "other/repo");
+        assert_eq!(ev["pr_number"], 9);
+        assert!(ev["pr_title"].is_null());
+        assert!(ev["pr_author"].is_null());
+        assert!(ev["ci_state"].is_null());
+    }
+
+    #[tokio::test]
+    async fn dry_run_graphql_merge_and_errors_emit_would_hold_while_non_merge_allows() {
+        let (_mock, f) = setup_dry_run(true).await;
+
+        // 1. Non-merge GraphQL query -> forwarded, allow audit, NO would_hold
+        let req_q = f
+            .builder(&f.key, "POST", "/discord/graphql")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"query":"query { viewer { login } }"}"#))
+            .unwrap();
+        let (p, _) = f.send(req_q).await.unwrap();
+        assert_eq!(p.status.as_u16(), 200);
+
+        // 2. GraphQL mergePullRequest -> forwarded, 1 would_hold
+        let req_m = f
+            .builder(&f.key, "POST", "/discord/graphql")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"operationName":"GetViewer","query":"mutation GetViewer { mergePullRequest(input: {}) { clientMutationId } }"}"#,
+            ))
+            .unwrap();
+        let (p, _) = f.send(req_m).await.unwrap();
+        assert_eq!(p.status.as_u16(), 200);
+
+        // 3. Malformed GraphQL -> forwarded under dry_run, 1 would_hold with classification_error
+        let req_err = f
+            .builder(&f.key, "POST", "/discord/graphql")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"query":"mutation { broken((("}"#))
+            .unwrap();
+        let (p, _) = f.send(req_err).await.unwrap();
+        assert_eq!(p.status.as_u16(), 200);
+
+        let events = wait_for_would_hold_lines(&f, 2).await;
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["action_class"], "github.pull_request.merge");
+        assert_eq!(events[1]["action_class"], "github.classification_error");
+    }
+
+    #[tokio::test]
+    async fn dry_run_off_matches_phase1_hold_behavior() {
+        let (_mock, f) = setup_dry_run(false).await;
+        let req = f
+            .builder(&f.key, "PUT", "/discord/repos/o/r/pulls/7/merge")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{}"#))
+            .unwrap();
+        let (p, _) = f.approved(req).await;
+        assert_eq!(p.status.as_u16(), 200);
+        let audit_text = String::from_utf8_lossy(&f.audit.lock().unwrap()).into_owned();
+        assert!(!audit_text.contains("\"would_hold\""));
     }
 }

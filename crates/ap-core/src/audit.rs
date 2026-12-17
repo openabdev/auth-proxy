@@ -107,6 +107,40 @@ impl HoldRec {
     }
 }
 
+/// Dry-run `would_hold` audit record emitted when a passthrough route with `dry_run = true`
+/// evaluates a request to `Hold`. The request is forwarded without blocking, and this record
+/// captures the would-be decision, classified action, and optional PR metadata.
+///
+/// Never carries credentials, auth headers, caller keys, or query strings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WouldHoldRec {
+    pub event: &'static str,
+    pub dry_run: bool,
+    pub would_be_decision: &'static str,
+    pub identity: String,
+    pub route: Option<String>,
+    pub method: String,
+    /// Route-relative path. Query and fragment are dropped and token segments redacted on write.
+    pub path: String,
+    pub action_class: String,
+    pub org_repo: Option<String>,
+    pub pr_number: Option<u64>,
+    pub pr_title: Option<String>,
+    pub pr_author: Option<String>,
+    pub ci_state: Option<String>,
+}
+
+impl WouldHoldRec {
+    /// Serialize as one JSON line with a trailing newline.
+    pub fn to_json_line(&self) -> String {
+        let mut rec = self.clone();
+        rec.path = crate::canon::redact_path(&path_only(&rec.path));
+        let mut line = serde_json::to_string(&rec).unwrap_or_else(|_| "{}".to_string());
+        line.push('\n');
+        line
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -556,6 +556,10 @@ pub struct Route {
     /// `expired`, 5..=600. Ignored in `blocking` mode, where `[passthrough].hold_secs` applies.
     #[serde(default = "default_hold_secs")]
     pub async_hold_secs: u64,
+    /// Passthrough routes only: evaluate holds and emit `would_hold` audit events without
+    /// blocking or holding traffic. Default false.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -1258,6 +1262,12 @@ impl Config {
             if !(5..=600).contains(&r.async_hold_secs) {
                 return Err(invalid(format!(
                     "route {:?}: async_hold_secs must be in 5..=600",
+                    r.name
+                )));
+            }
+            if r.dry_run && r.mode != RouteMode::Passthrough {
+                return Err(invalid(format!(
+                    "route {:?}: dry_run is only valid on passthrough routes",
                     r.name
                 )));
             }

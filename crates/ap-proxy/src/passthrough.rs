@@ -844,21 +844,33 @@ pub async fn handle(app: Arc<PtApp>, req: Request<Body>) -> Result<Response<Body
         }
     };
     if verdict == Verdict::Hold {
-        return hold_path::run(hold_path::Request {
-            app,
-            trail,
-            parts,
-            body,
-            prebuffered_body,
-            pt,
-            route,
-            generation: policy.generation,
-            rel: &rel,
-            identity: &identity_name,
-            drain,
-            token_admitted: pilot,
-        })
-        .await;
+        if route.dry_run {
+            emit_dry_run_would_hold(
+                &app,
+                &parts.headers,
+                route,
+                &identity_name,
+                parts.method.as_str(),
+                &rel,
+                prebuffered_body.as_deref(),
+            );
+        } else {
+            return hold_path::run(hold_path::Request {
+                app,
+                trail,
+                parts,
+                body,
+                prebuffered_body,
+                pt,
+                route,
+                generation: policy.generation,
+                rel: &rel,
+                identity: &identity_name,
+                drain,
+                token_admitted: pilot,
+            })
+            .await;
+        }
     }
 
     // 9. Declared length over the cap.
@@ -936,4 +948,109 @@ pub async fn handle(app: Arc<PtApp>, req: Request<Body>) -> Result<Response<Body
     *response.status_mut() = status;
     *response.headers_mut() = out_headers;
     Ok(response)
+}
+
+/// Emit a dry-run `would_hold` audit event without blocking, delay-failing, or mutating the
+/// forwarded request. When `org_repo` and `pr_number` are known, best-effort PR metadata
+/// enrichment runs in a background task with a short timeout and degrades to a sparser event on
+/// any failure.
+fn emit_dry_run_would_hold(
+    app: &Arc<PtApp>,
+    headers: &http::HeaderMap,
+    route: &ap_core::config::Route,
+    identity: &str,
+    method: &str,
+    rel: &str,
+    body: Option<&[u8]>,
+) {
+    let classified = ap_core::github::classify_request(method, rel, body);
+    let mut rec = ap_core::audit::WouldHoldRec {
+        event: "would_hold",
+        dry_run: true,
+        would_be_decision: "hold",
+        identity: identity.to_string(),
+        route: Some(route.name.clone()),
+        method: method.to_string(),
+        path: rel.to_string(),
+        action_class: classified.action_class,
+        org_repo: classified.org_repo.clone(),
+        pr_number: classified.pr_number,
+        pr_title: None,
+        pr_author: None,
+        ci_state: None,
+    };
+    let (Some(org_repo), Some(pr_number)) = (classified.org_repo, classified.pr_number) else {
+        app.audit.write_would_hold(&rec);
+        return;
+    };
+
+    let app_bg = Arc::clone(app);
+    let pr_url = forward::upstream_url(route, &format!("/repos/{org_repo}/pulls/{pr_number}"));
+    let route_clone = route.clone();
+    let auth_header = headers.get(header::AUTHORIZATION).cloned();
+
+    tokio::spawn(async move {
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut req = app_bg
+                .client
+                .get(&pr_url)
+                .header(header::ACCEPT, "application/vnd.github+json")
+                .header(header::USER_AGENT, "openab-sentinel");
+            if let Some(ref auth) = auth_header {
+                req = req.header(header::AUTHORIZATION, auth.clone());
+            }
+            if let Ok(resp) = req.send().await {
+                if resp.status().is_success() {
+                    if let Ok(pr_bytes) = resp.bytes().await {
+                        if let Ok(pr_json) = serde_json::from_slice::<serde_json::Value>(&pr_bytes)
+                        {
+                            rec.pr_title = pr_json
+                                .get("title")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string);
+                            rec.pr_author = pr_json
+                                .get("user")
+                                .and_then(|u| u.get("login"))
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string);
+                            if let Some(sha) = pr_json
+                                .get("head")
+                                .and_then(|h| h.get("sha"))
+                                .and_then(|v| v.as_str())
+                            {
+                                let status_url = forward::upstream_url(
+                                    &route_clone,
+                                    &format!("/repos/{org_repo}/commits/{sha}/status"),
+                                );
+                                let mut sreq = app_bg
+                                    .client
+                                    .get(&status_url)
+                                    .header(header::ACCEPT, "application/vnd.github+json")
+                                    .header(header::USER_AGENT, "openab-sentinel");
+                                if let Some(ref auth) = auth_header {
+                                    sreq = sreq.header(header::AUTHORIZATION, auth.clone());
+                                }
+                                if let Ok(sresp) = sreq.send().await {
+                                    if sresp.status().is_success() {
+                                        if let Ok(sbytes) = sresp.bytes().await {
+                                            if let Ok(sjson) =
+                                                serde_json::from_slice::<serde_json::Value>(&sbytes)
+                                            {
+                                                rec.ci_state = sjson
+                                                    .get("state")
+                                                    .and_then(|v| v.as_str())
+                                                    .map(str::to_string);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+        app_bg.audit.write_would_hold(&rec);
+    });
 }

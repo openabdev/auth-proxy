@@ -4,6 +4,7 @@ pub mod audit;
 pub mod canon;
 pub mod config;
 pub mod error;
+pub mod github;
 pub mod headers;
 pub mod outcome;
 pub mod policy;

@@ -8,7 +8,7 @@ use std::io::{self, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
-use ap_core::audit::{AuditRec, HoldRec};
+use ap_core::audit::{AuditRec, HoldRec, WouldHoldRec};
 
 /// Standard output, locked for each write.
 struct Stdout;
@@ -83,6 +83,11 @@ impl AuditSink {
 
     /// Write a request decision.
     pub fn write_rec(&self, rec: &AuditRec) {
+        self.write_line(&rec.to_json_line());
+    }
+
+    /// Write a dry-run would-hold event.
+    pub fn write_would_hold(&self, rec: &WouldHoldRec) {
         self.write_line(&rec.to_json_line());
     }
 

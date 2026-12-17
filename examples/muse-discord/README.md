@@ -22,7 +22,7 @@ through unchanged and only decides allow or deny.
 ```mermaid
 flowchart LR
     M["Muse connector helper<br/>(caller.py shape)"]
-    G["auth-proxy gate<br/>caller key, route, grant, audit"]
+    G["OAB Sentinel gate<br/>caller key, route, grant, audit"]
     D["discord.com"]
 
     M -->|"caller key (path or header)<br/>+ own Authorization"| G
@@ -89,7 +89,7 @@ In passthrough mode the gate never sets `Bearer` or `Bot`: the scheme is
 whatever Muse injects, so Muse must send `Authorization: Bot <token>` for a
 Discord bot token. The forwarder's hard-coded `Bearer` prefix only affects the
 credential-swap path of the sidecar mode; the per-route `credential_scheme` fix
-is tracked in [#12](https://github.com/openabdev/auth-proxy/issues/12) and
+is tracked in [#12](https://github.com/openabdev/openab-sentinel/issues/12) and
 does not change this example.
 
 ## Files

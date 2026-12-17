@@ -1,4 +1,4 @@
-# Recipe: kiro-cli behind auth-proxy (Kubernetes, Phase 1)
+# Recipe: kiro-cli behind OAB Sentinel (Kubernetes, Phase 1)
 
 This recipe runs kiro-cli in the agent container of `deploy/k8s/pod.yaml` so that it reaches the
 model API only through the proxy. The agent never sees the real API key.

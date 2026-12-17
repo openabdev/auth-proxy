@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 796" width="1200" height="796" role="img" aria-labelledby="t d">
-  <title id="t">auth-proxy architecture</title>
-  <desc id="d">An agent process in a pod holds only a caller key and a surrogate credential. Its requests go through auth-proxy, which swaps in the real credential from a proxy-only Secret mount and forwards to model and API providers. A separate CONNECT-only ap-egress handles other egress under an allowlist. The agent registers and revokes surrogates through the runtime over a Unix socket, and the runtime registers them with auth-proxy over a session plane using a signed hello. Per-UID netfilter rules confine the agent to loopback, and auth-proxy refuses to serve while the netcheck and netprobe checks fail. A note below describes the passthrough mode used for Muse.</desc>
+  <title id="t">OAB Sentinel architecture</title>
+  <desc id="d">An agent process in a pod holds only a caller key and a surrogate credential. Its requests go through OAB Sentinel, which swaps in the real credential from a proxy-only Secret mount and forwards to model and API providers. A separate CONNECT-only ap-egress handles other egress under an allowlist. The agent registers and revokes surrogates through the runtime over a Unix socket, and the runtime registers them with OAB Sentinel over a session plane using a signed hello. Per-UID netfilter rules confine the agent to loopback, and OAB Sentinel refuses to serve while the netcheck and netprobe checks fail. A note below describes the passthrough mode used for Muse.</desc>
   <defs>
     <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
       <path d="M0,0 L10,5 L0,10 z" fill="#475569"/>
@@ -27,7 +27,7 @@
   </defs>
 
   <rect class="bg" x="0" y="0" width="1200" height="796" rx="18"/>
-  <text class="h1" x="40" y="58">auth-proxy</text>
+  <text class="h1" x="40" y="58">OAB Sentinel</text>
   <text class="sub" x="40" y="88">The agent never holds a real credential. The proxy swaps one in on the way out.</text>
 
   <!-- pod boundary -->
@@ -46,9 +46,9 @@
   <text class="sm" x="70" y="386">holds a caller key + surrogate</text>
   <text class="sm" x="70" y="408">no real credential</text>
 
-  <!-- auth-proxy -->
+  <!-- OAB Sentinel -->
   <rect class="ap" x="440" y="160" width="330" height="240" rx="14"/>
-  <text class="lbl" x="462" y="194">auth-proxy</text>
+  <text class="lbl" x="452" y="194">OAB Sentinel</text>
   <text class="sm" x="462" y="218">checks caller key + surrogate, then</text>
   <text class="sm" x="462" y="238">swaps in the real credential</text>
   <rect class="card" x="462" y="300" width="286" height="76" rx="8"/>
@@ -70,7 +70,7 @@
   <text class="lbl" x="920" y="502">git, registries</text>
   <text class="sm" x="920" y="526">allowlisted destinations</text>
 
-  <!-- runtime -> auth-proxy (session plane) -->
+  <!-- runtime -> OAB Sentinel (session plane) -->
   <path class="sess" d="M280,210 L438,210" marker-end="url(#ahb)"/>
   <text class="cap" x="296" y="194">session plane</text>
   <text class="cap" x="288" y="234">signed hello, register</text>
@@ -78,10 +78,10 @@
   <path class="line" d="M165,328 L165,262" marker-end="url(#ah)"/>
   <text class="cap" x="177" y="290">runtime.sock: register,</text>
   <text class="cap" x="177" y="308">revoke, status</text>
-  <!-- agent -> auth-proxy -->
+  <!-- agent -> OAB Sentinel -->
   <path class="line" d="M280,380 L438,380" marker-end="url(#ah)"/>
   <text class="cap" x="296" y="364">loopback :18080</text>
-  <!-- auth-proxy -> providers -->
+  <!-- OAB Sentinel -> providers -->
   <path class="line" d="M770,240 L898,240" marker-end="url(#ah)"/>
   <text class="cap" x="796" y="222">real credential</text>
   <text class="cap" x="826" y="262">TLS</text>

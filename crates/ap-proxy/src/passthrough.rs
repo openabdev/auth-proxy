@@ -958,8 +958,8 @@ pub async fn handle(app: Arc<PtApp>, req: Request<Body>) -> Result<Response<Body
 /// GraphQL `mergePullRequest`), a background task performs a single read-only lookup against the
 /// exact configured route upstream (`forward::upstream_url`) within a 2s timeout, forwarding the
 /// caller's `Authorization` header (already marked sensitive; never retained, logged, or sent to
-/// any other host). Any lookup failure sets `enrichment_status = "unresolved"` rather than
-/// dropping the event or leaving silent nulls unexplained.
+/// any other host). Any lookup failure sets `enrichment_status` explicitly (`"no_id"`,
+/// `"lookup_failed"`, `"partial"`, or `"not_applicable"`).
 fn emit_dry_run_would_hold(
     app: &Arc<PtApp>,
     headers: &http::HeaderMap,
@@ -986,7 +986,7 @@ fn emit_dry_run_would_hold(
         pr_author: None,
         ci_state: None,
         enrichment_status: Some(if is_merge {
-            "unresolved".to_string()
+            "no_id".to_string()
         } else {
             "not_applicable".to_string()
         }),
@@ -996,6 +996,7 @@ fn emit_dry_run_would_hold(
 
     // Case 1: GraphQL mergePullRequest with a `pullRequestId` node ID -> `node(id:)` lookup.
     if let Some(pr_id) = classified.pull_request_id {
+        rec.enrichment_status = Some("lookup_failed".to_string());
         let app_bg = Arc::clone(app);
         let gql_url = forward::upstream_url(route, "/graphql");
         tokio::spawn(async move {
@@ -1034,21 +1035,28 @@ fn emit_dry_run_would_hold(
                                         .and_then(|a| a.get("login"))
                                         .and_then(|v| v.as_str())
                                         .map(str::to_string);
-                                    rec.ci_state = node
+                                    let rollup_state = node
                                         .get("commits")
                                         .and_then(|c| c.get("nodes"))
                                         .and_then(|n| n.get(0))
                                         .and_then(|n| n.get("commit"))
                                         .and_then(|c| c.get("statusCheckRollup"))
                                         .and_then(|s| s.get("state"))
-                                        .and_then(|v| v.as_str())
-                                        .map(str::to_string);
+                                        .and_then(|v| v.as_str());
+                                    rec.ci_state = Some(
+                                        ap_core::github::CiState::from_graphql_rollup(rollup_state),
+                                    );
                                     if rec.org_repo.is_some() || rec.pr_title.is_some() {
-                                        rec.enrichment_status = Some(if rec.ci_state.is_some() {
-                                            "resolved".to_string()
-                                        } else {
-                                            "partial".to_string()
-                                        });
+                                        rec.enrichment_status = Some(
+                                            if matches!(
+                                                rec.ci_state,
+                                                Some(ap_core::github::CiState::None) | None
+                                            ) {
+                                                "partial".to_string()
+                                            } else {
+                                                "resolved".to_string()
+                                            },
+                                        );
                                     }
                                 }
                             }
@@ -1068,6 +1076,7 @@ fn emit_dry_run_would_hold(
         return;
     };
 
+    rec.enrichment_status = Some("lookup_failed".to_string());
     let app_bg = Arc::clone(app);
     let pr_url = forward::upstream_url(route, &format!("/repos/{org_repo}/pulls/{pr_number}"));
     let route_clone = route.clone();
@@ -1113,85 +1122,52 @@ fn emit_dry_run_would_hold(
                                 if let Some(ref auth) = auth_header {
                                     sreq = sreq.header(header::AUTHORIZATION, auth.clone());
                                 }
-                                if let Ok(sresp) = sreq.send().await {
-                                    if sresp.status().is_success() {
-                                        if let Ok(sbytes) = sresp.bytes().await {
-                                            if let Ok(sjson) =
-                                                serde_json::from_slice::<serde_json::Value>(&sbytes)
-                                            {
-                                                rec.ci_state = sjson
-                                                    .get("state")
-                                                    .and_then(|v| v.as_str())
-                                                    .map(str::to_string);
-                                            }
-                                        }
-                                    }
+                                let status_json = match sreq.send().await {
+                                    Ok(sresp) if sresp.status().is_success() => sresp
+                                        .bytes()
+                                        .await
+                                        .ok()
+                                        .and_then(|b| serde_json::from_slice(&b).ok()),
+                                    _ => None,
+                                };
+
+                                let cr_url = forward::upstream_url(
+                                    &route_clone,
+                                    &format!("/repos/{org_repo}/commits/{sha}/check-runs"),
+                                );
+                                let mut creq = app_bg
+                                    .client
+                                    .get(&cr_url)
+                                    .header(header::ACCEPT, "application/vnd.github+json")
+                                    .header(header::USER_AGENT, "openab-sentinel");
+                                if let Some(ref auth) = auth_header {
+                                    creq = creq.header(header::AUTHORIZATION, auth.clone());
                                 }
-                                // If legacy commit status is absent/pending, also check check-runs.
-                                if rec.ci_state.as_deref().is_none_or(|s| s == "pending") {
-                                    let cr_url = forward::upstream_url(
-                                        &route_clone,
-                                        &format!("/repos/{org_repo}/commits/{sha}/check-runs"),
-                                    );
-                                    let mut creq = app_bg
-                                        .client
-                                        .get(&cr_url)
-                                        .header(header::ACCEPT, "application/vnd.github+json")
-                                        .header(header::USER_AGENT, "openab-sentinel");
-                                    if let Some(ref auth) = auth_header {
-                                        creq = creq.header(header::AUTHORIZATION, auth.clone());
-                                    }
-                                    if let Ok(cresp) = creq.send().await {
-                                        if cresp.status().is_success() {
-                                            if let Ok(cbytes) = cresp.bytes().await {
-                                                if let Ok(cjson) =
-                                                    serde_json::from_slice::<serde_json::Value>(
-                                                        &cbytes,
-                                                    )
-                                                {
-                                                    if let Some(runs) = cjson
-                                                        .get("check_runs")
-                                                        .and_then(|r| r.as_array())
-                                                    {
-                                                        if !runs.is_empty() {
-                                                            let any_fail = runs.iter().any(|r| {
-                                                                matches!(
-                                                                    r.get("conclusion")
-                                                                        .and_then(|c| c.as_str()),
-                                                                    Some(
-                                                                        "failure"
-                                                                            | "timed_out"
-                                                                            | "cancelled"
-                                                                            | "action_required"
-                                                                    )
-                                                                )
-                                                            });
-                                                            let all_done = runs.iter().all(|r| {
-                                                                r.get("status")
-                                                                    .and_then(|s| s.as_str())
-                                                                    == Some("completed")
-                                                            });
-                                                            rec.ci_state = Some(if any_fail {
-                                                                "failure".to_string()
-                                                            } else if all_done {
-                                                                "success".to_string()
-                                                            } else {
-                                                                "pending".to_string()
-                                                            });
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
+                                let cr_json = match creq.send().await {
+                                    Ok(cresp) if cresp.status().is_success() => cresp
+                                        .bytes()
+                                        .await
+                                        .ok()
+                                        .and_then(|b| serde_json::from_slice(&b).ok()),
+                                    _ => None,
+                                };
+
+                                rec.ci_state = Some(ap_core::github::CiState::from_rest_checks(
+                                    status_json.as_ref(),
+                                    cr_json.as_ref(),
+                                ));
                             }
                             if rec.pr_title.is_some() || rec.pr_author.is_some() {
-                                rec.enrichment_status = Some(if rec.ci_state.is_some() {
-                                    "resolved".to_string()
-                                } else {
-                                    "partial".to_string()
-                                });
+                                rec.enrichment_status = Some(
+                                    if matches!(
+                                        rec.ci_state,
+                                        Some(ap_core::github::CiState::None) | None
+                                    ) {
+                                        "partial".to_string()
+                                    } else {
+                                        "resolved".to_string()
+                                    },
+                                );
                             }
                         }
                     }

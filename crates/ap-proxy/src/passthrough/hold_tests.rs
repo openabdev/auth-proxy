@@ -181,7 +181,18 @@ async fn serve(
         return Ok(hyper::Response::builder()
             .status(200)
             .header("content-type", "application/json")
-            .body(full(r#"{"state":"success"}"#))
+            .body(full(r#"{"state":"success","total_count":1}"#))
+            .unwrap());
+    }
+    if parts.method == hyper::Method::GET
+        && parts.uri.path() == "/repos/enrich-org/enrich-repo/commits/abc123/check-runs"
+    {
+        return Ok(hyper::Response::builder()
+            .status(200)
+            .header("content-type", "application/json")
+            .body(full(
+                r#"{"check_runs":[{"status":"completed","conclusion":"success"}]}"#,
+            ))
             .unwrap());
     }
     match tail.as_str() {
@@ -3587,7 +3598,7 @@ graphql_mutations = ["mergePullRequest"]
         assert!(ev["pr_title"].is_null());
         assert!(ev["pr_author"].is_null());
         assert!(ev["ci_state"].is_null());
-        assert_eq!(ev["enrichment_status"], "unresolved");
+        assert_eq!(ev["enrichment_status"], "lookup_failed");
     }
 
     #[tokio::test]
@@ -3645,12 +3656,12 @@ graphql_mutations = ["mergePullRequest"]
         assert_eq!(enriched["pr_number"], 42);
         assert_eq!(enriched["pr_title"], "GraphQL Merge PR");
         assert_eq!(enriched["pr_author"], "pahud");
-        assert_eq!(enriched["ci_state"], "SUCCESS");
+        assert_eq!(enriched["ci_state"], "success");
 
         let unresolved = events
             .iter()
-            .find(|e| e["enrichment_status"] == "unresolved")
-            .expect("unresolved GraphQL would_hold");
+            .find(|e| e["enrichment_status"] == "no_id")
+            .expect("no_id GraphQL would_hold");
         assert_eq!(unresolved["action_class"], "github.pull_request.merge");
 
         let err_ev = events

@@ -261,6 +261,121 @@ fn classify_graphql_request(body: Option<&[u8]>) -> GitHubAction {
     }
 }
 
+/// Normalized CI state across both GitHub REST and GraphQL enrichment paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CiState {
+    Success,
+    Failure,
+    Pending,
+    Error,
+    None,
+}
+
+impl CiState {
+    /// Derive normalized `CiState` from GraphQL `statusCheckRollup.state`.
+    pub fn from_graphql_rollup(state: Option<&str>) -> Self {
+        match state {
+            Some("SUCCESS") => Self::Success,
+            Some("FAILURE") => Self::Failure,
+            Some("ERROR") => Self::Error,
+            Some("PENDING" | "EXPECTED") => Self::Pending,
+            _ => Self::None,
+        }
+    }
+
+    /// Conservatively derive normalized `CiState` from REST `/commits/{sha}/status` and
+    /// `/commits/{sha}/check-runs`. Incomplete evidence (either endpoint missing/errored) never
+    /// reports `Success`.
+    pub fn from_rest_checks(
+        status_json: Option<&serde_json::Value>,
+        check_runs_json: Option<&serde_json::Value>,
+    ) -> Self {
+        let mut any_failure = false;
+        let mut any_error = false;
+        let mut any_pending = false;
+        let mut has_passing = false;
+
+        match status_json {
+            None => {
+                // Missing commit-status evidence: cannot claim success.
+                any_pending = true;
+            }
+            Some(sj) => {
+                let state = sj.get("state").and_then(|v| v.as_str());
+                let total_count = sj.get("total_count").and_then(|v| v.as_u64()).unwrap_or(0);
+                match state {
+                    Some("failure") => any_failure = true,
+                    Some("error") => any_error = true,
+                    Some("success") if total_count > 0 || sj.get("total_count").is_none() => {
+                        has_passing = true;
+                    }
+                    Some("pending") if total_count > 0 => any_pending = true,
+                    _ => {}
+                }
+            }
+        }
+
+        match check_runs_json {
+            None => {
+                // Missing check-runs evidence: cannot claim success.
+                any_pending = true;
+            }
+            Some(cj) => {
+                if let Some(runs) = cj.get("check_runs").and_then(|r| r.as_array()) {
+                    if !runs.is_empty() {
+                        let mut all_ok = true;
+                        for r in runs {
+                            let status = r.get("status").and_then(|s| s.as_str());
+                            let conclusion = r.get("conclusion").and_then(|c| c.as_str());
+                            if status != Some("completed") {
+                                any_pending = true;
+                                all_ok = false;
+                            } else {
+                                match conclusion {
+                                    Some(
+                                        "failure" | "timed_out" | "action_required"
+                                        | "startup_failure",
+                                    ) => {
+                                        any_failure = true;
+                                        all_ok = false;
+                                    }
+                                    Some("cancelled") => {
+                                        any_error = true;
+                                        all_ok = false;
+                                    }
+                                    Some("success" | "neutral" | "skipped") => {}
+                                    _ => {
+                                        any_pending = true;
+                                        all_ok = false;
+                                    }
+                                }
+                            }
+                        }
+                        if all_ok {
+                            has_passing = true;
+                        }
+                    }
+                } else {
+                    any_pending = true;
+                }
+            }
+        }
+
+        if any_failure {
+            Self::Failure
+        } else if any_error {
+            Self::Error
+        } else if any_pending {
+            Self::Pending
+        } else if has_passing {
+            Self::Success
+        } else {
+            Self::None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -345,6 +460,74 @@ mod tests {
         assert_eq!(
             classify_request("POST", "/graphql", Some(broken)).action_class,
             "github.classification_error"
+        );
+    }
+
+    #[test]
+    fn ci_state_normalization_and_conservative_rest_derivation() {
+        // Equivalent green PRs on GraphQL and REST produce identical normalized CiState::Success
+        assert_eq!(
+            CiState::from_graphql_rollup(Some("SUCCESS")),
+            CiState::Success
+        );
+        assert_eq!(
+            CiState::from_rest_checks(
+                Some(&serde_json::json!({"state": "success", "total_count": 1})),
+                Some(
+                    &serde_json::json!({"check_runs": [{"status": "completed", "conclusion": "success"}]})
+                ),
+            ),
+            CiState::Success
+        );
+
+        // GraphQL variants
+        assert_eq!(
+            CiState::from_graphql_rollup(Some("FAILURE")),
+            CiState::Failure
+        );
+        assert_eq!(CiState::from_graphql_rollup(Some("ERROR")), CiState::Error);
+        assert_eq!(
+            CiState::from_graphql_rollup(Some("PENDING")),
+            CiState::Pending
+        );
+        assert_eq!(CiState::from_graphql_rollup(None), CiState::None);
+
+        // Incomplete REST evidence NEVER reports false-green
+        assert_eq!(
+            CiState::from_rest_checks(
+                Some(&serde_json::json!({"state": "success", "total_count": 1})),
+                None,
+            ),
+            CiState::Pending
+        );
+        assert_eq!(
+            CiState::from_rest_checks(
+                None,
+                Some(
+                    &serde_json::json!({"check_runs": [{"status": "completed", "conclusion": "success"}]})
+                ),
+            ),
+            CiState::Pending
+        );
+
+        // Failing check-run overrides green commit status
+        assert_eq!(
+            CiState::from_rest_checks(
+                Some(&serde_json::json!({"state": "success", "total_count": 1})),
+                Some(
+                    &serde_json::json!({"check_runs": [{"status": "completed", "conclusion": "failure"}]})
+                ),
+            ),
+            CiState::Failure
+        );
+
+        // Empty status + empty check-runs -> None (not Success)
+        assert_eq!(
+            CiState::from_rest_checks(
+                Some(&serde_json::json!({"state": "pending", "total_count": 0})),
+                Some(&serde_json::json!({"check_runs": []})),
+            ),
+            CiState::None
         );
     }
 }

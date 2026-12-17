@@ -1451,6 +1451,7 @@ impl Config {
             g.decision == Decision::Hold
                 && g.body_predicates.is_empty()
                 && g.graphql_mutations.is_empty()
+                && !self.routes.iter().any(|r| r.name == g.route && r.dry_run)
         }) {
             for a in self.grants.iter().filter(|g| {
                 g.decision == Decision::Allow
@@ -3161,6 +3162,23 @@ paths = ["/api/v10/channels/", "/api/v10/users/@me"]
         );
         assert_eq!(load(&ok).unwrap().routes[0].credential_scheme, "Bot");
         assert_eq!(load(&base()).unwrap().routes[0].credential_scheme, "Bearer");
+    }
+
+    #[test]
+    fn github_dry_run_runbook_toml_loads_verbatim() {
+        let md = include_str!("../../../docs/runbooks/github-dry-run.md");
+        let start = md
+            .find("```toml\n")
+            .expect("runbook must contain ```toml block")
+            + "```toml\n".len();
+        let end = md[start..]
+            .find("```")
+            .expect("runbook toml block must close")
+            + start;
+        let toml_text =
+            md[start..end].replace("<64 lowercase hex, sha256 of the issued apk_ key>", H64);
+        let cfg = load(&toml_text).expect("runbook TOML example must validate verbatim");
+        assert!(cfg.routes.iter().any(|r| r.name == "github" && r.dry_run));
     }
 
     #[test]

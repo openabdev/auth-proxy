@@ -18,10 +18,25 @@ pub(super) fn params() -> Params {
         retry: Duration::from_millis(20),
         max_record_bytes: 4096,
         max_total_bytes: 1 << 30,
+        group_commit: false,
+        group_commit_max_ms: 5,
+        max_segment_bytes: 67_108_864,
         shutdown_grace: Duration::from_millis(300),
         ready_writes: 3,
         ready_after: Duration::from_millis(100),
     }
+}
+
+#[test]
+fn params_from_config_maps_audit_fields() {
+    let audit = ap_core::config::Audit {
+        fsync: Some(ap_core::config::AuditFsync::GroupCommit),
+        ..Default::default()
+    };
+    let p = Params::from_config(&audit);
+    assert!(p.group_commit);
+    assert_eq!(p.group_commit_max_ms, 5);
+    assert_eq!(p.max_segment_bytes, 67_108_864);
 }
 
 pub(super) fn quiet() -> Notice {

@@ -302,6 +302,7 @@ pub enum AuditSinkKind {
 #[serde(rename_all = "snake_case")]
 pub enum AuditFsync {
     PerRecord,
+    GroupCommit,
     /// Parsed so that the refusal names it; `fail_closed` rejects it.
     None,
 }
@@ -1604,7 +1605,7 @@ allow = ["github.com:443"]
         expect_invalid(&head, "fsync");
         expect_invalid(&format!("{head}fsync = \"none\"\n"), "fsync");
         // An unknown value, and the later-stage value, do not parse at all.
-        expect_parse_error(&format!("{head}fsync = \"group_commit\"\n"));
+        expect_invalid(&format!("{head}fsync = \"group_commit\"\n"), "fsync");
         expect_parse_error(&format!("{head}fsync = \"sometimes\"\n"));
     }
 

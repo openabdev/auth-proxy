@@ -27,6 +27,9 @@ pub struct Params {
     pub retry: Duration,
     pub max_record_bytes: usize,
     pub max_total_bytes: u64,
+    pub group_commit: bool,
+    pub group_commit_max_ms: u64,
+    pub max_segment_bytes: u64,
     pub shutdown_grace: Duration,
     /// After a `gap` is durable, gating stays refused until this many further writes have been
     /// made durable or `ready_after` has passed, whichever comes first (8.3).
@@ -43,6 +46,9 @@ impl Params {
             retry: Duration::from_millis(a.retry_ms),
             max_record_bytes: a.max_record_bytes,
             max_total_bytes: a.max_total_bytes,
+            group_commit: a.fsync == Some(ap_core::config::AuditFsync::GroupCommit),
+            group_commit_max_ms: 5,
+            max_segment_bytes: 67_108_864,
             shutdown_grace: Duration::from_millis(a.shutdown_grace_ms),
             ready_writes: 3,
             ready_after: Duration::from_secs(10),

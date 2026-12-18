@@ -997,7 +997,9 @@ pub async fn handle(app: Arc<PtApp>, req: Request<Body>) -> Result<Response<Body
     Ok(response)
 }
 
-pub(crate) use github_enrich::{MAX_CONCURRENT_ENRICHMENTS, MAX_ENRICHMENT_BODY_BYTES};
+pub(crate) use github_enrich::MAX_CONCURRENT_ENRICHMENTS;
+#[cfg(test)]
+pub(crate) use github_enrich::MAX_ENRICHMENT_BODY_BYTES;
 
 /// Emit a `would_hold` audit record for a dry-run route without blocking the request.
 ///
@@ -1044,9 +1046,10 @@ fn emit_dry_run_would_hold(
         return;
     }
 
-    let dedup_key = if let Some(pr_id) = classified.pull_request_id.as_deref() {
+    rec.enrichment_status = Some("lookup_failed".to_string());
+    let dedup_key = if let Some(pr_id) = base.pull_request_id.as_deref() {
         (route.name.clone(), format!("gql:{pr_id}"))
-    } else if let (Some(org_repo), Some(pr_num)) = (classified.org_repo.as_deref(), classified.pr_number) {
+    } else if let (Some(org_repo), Some(pr_num)) = (rec.org_repo.as_deref(), rec.pr_number) {
         (route.name.clone(), format!("rest:{org_repo}#{pr_num}"))
     } else {
         app.audit.write_would_hold(&rec);
@@ -1066,10 +1069,7 @@ fn emit_dry_run_would_hold(
         app.audit.write_would_hold(&rec);
         return;
     }
-    let guard = github_enrich::InflightGuard::new(
-        Arc::clone(&app.enrichment_inflight),
-        dedup_key,
-    );
+    let guard = github_enrich::InflightGuard::new(Arc::clone(&app.enrichment_inflight), dedup_key);
     let app_bg = Arc::clone(app);
     let route_clone = route.clone();
     let method_owned = method.to_string();

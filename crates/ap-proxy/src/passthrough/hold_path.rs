@@ -684,7 +684,34 @@ pub(super) async fn run(r: Request<'_>) -> Result<Response<Body>, ConnAbort> {
     };
     guard.record(&decision);
     match decision {
-        Decision::Approved { confirm, approver } => {
+        Decision::Approved {
+            confirm,
+            approver,
+            github_card,
+        } => {
+            let mut headers = headers;
+            let bytes = match enforce_merge_head_sha(
+                &app,
+                route,
+                github_card.as_deref(),
+                &mut headers,
+                bytes,
+            )
+            .await
+            {
+                Ok(b) => b,
+                Err(_reason) => {
+                    confirm.send(Confirm::ConnectFailed);
+                    guard.phase = Phase::Done;
+                    guard.write(
+                        "head_sha_mismatch",
+                        Some(&approver),
+                        Some("head_sha_mismatch"),
+                        Some(409),
+                    );
+                    return Ok(refuse_head_sha_mismatch(&app, &trail));
+                }
+            };
             guard.phase = Phase::Approved;
             forward_approved(Forward {
                 app,
@@ -881,4 +908,95 @@ async fn forward_approved(f: Forward<'_>) -> Result<Response<Body>, ConnAbort> {
     *response.status_mut() = status;
     *response.headers_mut() = out_headers;
     Ok(response)
+}
+
+/// Enforce TOCTOU head SHA pinning for approved GitHub merge requests.
+///
+/// If the held card was enriched with a `head_sha`:
+/// 1. Revalidate the live PR head SHA upstream using ONLY the route's proxy-owned read-only
+///    credential; fail closed if it cannot be verified or moved (`sha1 -> sha2`).
+/// 2. For REST merge requests, reject any caller-supplied `sha` that disagrees with `pinned_sha`
+///    and inject `"sha": pinned_sha` into the forwarded JSON body (clearing `content-length` so
+///    reqwest recomputes it).
+/// 3. For GraphQL merge requests, reject any caller-supplied `expectedHeadOid` that disagrees
+///    with `pinned_sha`.
+pub(super) async fn enforce_merge_head_sha(
+    app: &PtApp,
+    route: &Route,
+    github_card: Option<&ap_core::github::GitHubCard>,
+    headers: &mut HeaderMap,
+    bytes: Bytes,
+) -> Result<Bytes, &'static str> {
+    let Some(card) = github_card else {
+        return Ok(bytes);
+    };
+    if card.action_class != "github.pull_request.merge" {
+        return Ok(bytes);
+    }
+    let Some(pinned_sha) = card.head_sha.as_deref().filter(|s| !s.is_empty()) else {
+        return Ok(bytes);
+    };
+
+    let current_sha = super::github_enrich::fetch_current_head_sha(app, route, card)
+        .await
+        .ok_or("head_sha_unverified")?;
+    if current_sha != pinned_sha {
+        return Err("head_sha_mismatch");
+    }
+
+    if card.pull_request_id.is_some() {
+        // GraphQL mergePullRequest: reject mismatched expectedHeadOid if caller supplied one.
+        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+            let supplied = val
+                .get("variables")
+                .and_then(|v| v.get("input"))
+                .and_then(|i| i.get("expectedHeadOid"))
+                .and_then(|s| s.as_str())
+                .or_else(|| {
+                    val.get("variables")
+                        .and_then(|v| v.get("expectedHeadOid"))
+                        .and_then(|s| s.as_str())
+                });
+            if supplied.is_some_and(|s| s != pinned_sha) {
+                return Err("head_sha_mismatch");
+            }
+        }
+        return Ok(bytes);
+    }
+
+    // REST merge PUT /repos/:owner/:repo/pulls/:num/merge: pin `sha` in forwarded JSON body.
+    let mut obj = if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        serde_json::Map::new()
+    } else {
+        match serde_json::from_slice::<serde_json::Value>(&bytes) {
+            Ok(serde_json::Value::Object(m)) => m,
+            _ => return Err("head_sha_body_invalid"),
+        }
+    };
+    if let Some(existing) = obj.get("sha").and_then(|v| v.as_str()) {
+        if existing != pinned_sha {
+            return Err("head_sha_mismatch");
+        }
+    }
+    obj.insert(
+        "sha".to_string(),
+        serde_json::Value::String(pinned_sha.to_string()),
+    );
+    let pinned_bytes = serde_json::to_vec(&serde_json::Value::Object(obj))
+        .map_err(|_| "head_sha_encode_failed")?;
+    headers.remove(header::CONTENT_LENGTH);
+    Ok(Bytes::from(pinned_bytes))
+}
+
+fn refuse_head_sha_mismatch(app: &PtApp, trail: &Trail) -> Response<Body> {
+    let mut resp = Response::new(Body::from(
+        r#"{"error":"head_sha_mismatch","message":"PR head SHA changed or could not be verified since approval card was rendered"}"#,
+    ));
+    *resp.status_mut() = http::StatusCode::CONFLICT;
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    trail.write_evidence(&app.audit, 409);
+    resp
 }

@@ -34,7 +34,10 @@ pub(super) struct InflightGuard {
 }
 
 impl InflightGuard {
-    pub(super) fn new(inflight: Arc<Mutex<HashSet<(String, String)>>>, key: (String, String)) -> Self {
+    pub(super) fn new(
+        inflight: Arc<Mutex<HashSet<(String, String)>>>,
+        key: (String, String),
+    ) -> Self {
         Self { inflight, key }
     }
 }
@@ -186,16 +189,27 @@ pub(super) async fn fetch_current_head_sha(
             "query": "query($id: ID!) { node(id: $id) { ... on PullRequest { headRefOid commits(last: 1) { nodes { commit { oid } } } } } }",
             "variables": { "id": pr_id }
         });
-        let req = enrichment_request(&app.client, reqwest::Method::POST, &gql_url, enrichment_auth)
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(query.to_string());
-        let resp = tokio::time::timeout(ENRICH_TIMEOUT, req.send()).await.ok()?.ok()?;
+        let req = enrichment_request(
+            &app.client,
+            reqwest::Method::POST,
+            &gql_url,
+            enrichment_auth,
+        )
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(query.to_string());
+        let resp = tokio::time::timeout(ENRICH_TIMEOUT, req.send())
+            .await
+            .ok()?
+            .ok()?;
         if !resp.status().is_success() {
             return None;
         }
-        let bytes = tokio::time::timeout(ENRICH_TIMEOUT, read_bounded_body(resp, MAX_ENRICHMENT_BODY_BYTES))
-            .await
-            .ok()??;
+        let bytes = tokio::time::timeout(
+            ENRICH_TIMEOUT,
+            read_bounded_body(resp, MAX_ENRICHMENT_BODY_BYTES),
+        )
+        .await
+        .ok()??;
         let val = serde_json::from_slice::<serde_json::Value>(&bytes).ok()?;
         let node = val.get("data")?.get("node")?;
         return node
@@ -216,13 +230,19 @@ pub(super) async fn fetch_current_head_sha(
     let (org_repo, pr_number) = (card.org_repo.as_deref()?, card.pr_number?);
     let pr_url = forward::upstream_url(route, &format!("/repos/{org_repo}/pulls/{pr_number}"));
     let req = enrichment_request(&app.client, reqwest::Method::GET, &pr_url, enrichment_auth);
-    let resp = tokio::time::timeout(ENRICH_TIMEOUT, req.send()).await.ok()?.ok()?;
+    let resp = tokio::time::timeout(ENRICH_TIMEOUT, req.send())
+        .await
+        .ok()?
+        .ok()?;
     if !resp.status().is_success() {
         return None;
     }
-    let bytes = tokio::time::timeout(ENRICH_TIMEOUT, read_bounded_body(resp, MAX_ENRICHMENT_BODY_BYTES))
-        .await
-        .ok()??;
+    let bytes = tokio::time::timeout(
+        ENRICH_TIMEOUT,
+        read_bounded_body(resp, MAX_ENRICHMENT_BODY_BYTES),
+    )
+    .await
+    .ok()??;
     let pr_json = serde_json::from_slice::<serde_json::Value>(&bytes).ok()?;
     pr_json
         .get("head")

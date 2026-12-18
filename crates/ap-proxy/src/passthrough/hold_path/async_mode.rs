@@ -29,6 +29,7 @@ pub(super) struct Request<'a> {
 struct Drive {
     app: Arc<PtApp>,
     trail: Trail,
+    route: Route,
     req: Arc<HeldRequest>,
     guard: Guard,
     fin: FinishGuard,
@@ -136,6 +137,7 @@ pub(super) async fn run(r: Request<'_>) -> Response<Body> {
     tasks.spawn(drive(Drive {
         app,
         trail,
+        route: route.clone(),
         req,
         guard,
         fin,
@@ -155,6 +157,7 @@ async fn drive(d: Drive) {
     let Drive {
         app,
         trail,
+        route,
         req,
         mut guard,
         fin,
@@ -212,7 +215,35 @@ async fn drive(d: Drive) {
     };
     guard.record(&decision);
     match decision {
-        Decision::Approved { confirm, approver } => {
+        Decision::Approved {
+            confirm,
+            approver,
+            github_card,
+        } => {
+            let mut headers = headers;
+            let bytes = match enforce_merge_head_sha(
+                &app,
+                &route,
+                github_card.as_deref(),
+                &mut headers,
+                bytes,
+            )
+            .await
+            {
+                Ok(b) => b,
+                Err(_reason) => {
+                    confirm.send(Confirm::ConnectFailed);
+                    guard.phase = Phase::Done;
+                    guard.write(
+                        "head_sha_mismatch",
+                        Some(&approver),
+                        Some("head_sha_mismatch"),
+                        Some(409),
+                    );
+                    fin.finish(Final::SendFailed);
+                    return;
+                }
+            };
             guard.phase = Phase::Approved;
             let out = forward(
                 &app,

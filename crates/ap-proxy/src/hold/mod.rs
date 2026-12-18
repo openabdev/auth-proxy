@@ -408,6 +408,7 @@ impl Table {
                     let decision = Decision::Approved {
                         approver: approver.to_string(),
                         confirm: ConfirmTx(ctx),
+                        github_card: entry.github_card.clone().map(Box::new),
                     };
                     match entry.tx.take().map(|tx| tx.send(decision)) {
                         Some(Ok(())) => crx,
@@ -618,6 +619,7 @@ impl Table {
                 let decision = Decision::Approved {
                     approver: approver.to_string(),
                     confirm: ConfirmTx(ctx),
+                    github_card: entry.github_card.clone().map(Box::new),
                 };
                 match entry.tx.take().map(|tx| tx.send(decision)) {
                     Some(Ok(())) => CallbackTransition::ApproveStarted(crx),

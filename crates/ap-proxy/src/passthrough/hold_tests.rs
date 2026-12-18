@@ -294,6 +294,56 @@ async fn serve(
             .unwrap());
     }
     if parts.method == hyper::Method::GET
+        && parts.uri.path() == "/repos/enrich-toctou/enrich-repo/pulls/7"
+    {
+        static TOCTOU_HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let hit = TOCTOU_HITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let sha = if hit == 0 {
+            "1111111111111111111111111111111111111111"
+        } else {
+            "2222222222222222222222222222222222222222"
+        };
+        return Ok(hyper::Response::builder()
+            .status(200)
+            .header("content-type", "application/json")
+            .body(
+                Full::new(Bytes::from(format!(
+                    r#"{{"title":"TOCTOU PR","user":{{"login":"pahud"}},"head":{{"sha":"{sha}"}},"changed_files":1,"additions":2,"deletions":0,"body":"Test"}}"#
+                )))
+                .map_err(|never: Infallible| match never {})
+                .boxed_unsync(),
+            )
+            .unwrap());
+    }
+    if parts.method == hyper::Method::GET
+        && parts
+            .uri
+            .path()
+            .starts_with("/repos/enrich-toctou/enrich-repo/commits/")
+        && parts.uri.path().ends_with("/status")
+    {
+        return Ok(hyper::Response::builder()
+            .status(200)
+            .header("content-type", "application/json")
+            .body(full(r#"{"state":"success","total_count":1}"#))
+            .unwrap());
+    }
+    if parts.method == hyper::Method::GET
+        && parts
+            .uri
+            .path()
+            .starts_with("/repos/enrich-toctou/enrich-repo/commits/")
+        && parts.uri.path().ends_with("/check-runs")
+    {
+        return Ok(hyper::Response::builder()
+            .status(200)
+            .header("content-type", "application/json")
+            .body(full(
+                r#"{"total_count":1,"check_runs":[{"status":"completed","conclusion":"success"}]}"#,
+            ))
+            .unwrap());
+    }
+    if parts.method == hyper::Method::GET
         && parts.uri.path() == "/repos/enrich-org/enrich-repo/pulls/7"
     {
         return Ok(hyper::Response::builder()
@@ -4289,6 +4339,10 @@ graphql_mutations = ["mergePullRequest", "closePullRequest"]
             "card: {card_text}"
         );
         assert!(
+            card_text.contains("Head: "),
+            "merge card must display pinned head SHA: {card_text}"
+        );
+        assert!(
             card_text.contains("Enrichment: resolved"),
             "card: {card_text}"
         );
@@ -4331,9 +4385,16 @@ graphql_mutations = ["mergePullRequest", "closePullRequest"]
         .await;
 
         let recorded_after = mock.recorded();
-        assert!(recorded_after.iter().any(|r| {
-            r.method == "PUT" && r.uri == "/repos/enrich-org/enrich-repo/pulls/7/merge"
-        }));
+        let merge_put = recorded_after
+            .iter()
+            .find(|r| r.method == "PUT" && r.uri == "/repos/enrich-org/enrich-repo/pulls/7/merge")
+            .expect("expected forwarded merge PUT");
+        let merge_body: serde_json::Value =
+            serde_json::from_slice(&merge_put.body).expect("valid json merge body");
+        assert!(
+            merge_body.get("sha").and_then(|v| v.as_str()).is_some(),
+            "forwarded REST merge must pin head sha: {merge_body}"
+        );
 
         let transitions: Vec<String> = audit_records(&f)
             .into_iter()
@@ -4471,8 +4532,12 @@ graphql_mutations = ["mergePullRequest", "closePullRequest"]
             "partial: {partial_text}"
         );
         assert!(
-            partial_text.contains("CI: none (partial)"),
+            partial_text.contains("CI: none\n"),
             "partial: {partial_text}"
+        );
+        assert!(
+            !partial_text.contains("CI: none (partial)"),
+            "partial must not hardcode (partial) suffix: {partial_text}"
         );
         assert!(
             partial_text.contains("Enrichment: partial"),
@@ -4582,5 +4647,52 @@ graphql_mutations = ["mergePullRequest", "closePullRequest"]
         assert_eq!(calls[3].1, crate::notify::TEXT);
 
         h_discord.abort();
+    }
+
+    #[tokio::test]
+    async fn github_merge_head_sha_toctou_fails_closed_never_forwards_sha2() {
+        let proxy_tok = "ghp_proxy_toctou_r2";
+        let (mock, f, notifier, _dir) = setup_github_async(Some(proxy_tok), 30).await;
+
+        let mut req = f
+            .builder(
+                &f.key,
+                "PUT",
+                "/github/repos/enrich-toctou/enrich-repo/pulls/7/merge",
+            )
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"commit_title":"Merge PR #7"}"#))
+            .unwrap();
+        req.headers_mut()
+            .insert("authorization", "Bearer ghp_caller_toctou".parse().unwrap());
+        let (p, b) = f.send(req).await.unwrap();
+        assert_eq!(p.status.as_u16(), 202);
+        let accepted: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        let id = accepted["request_id"].as_str().unwrap().to_string();
+
+        // Card was enriched with sha1 (1111...1111).
+        let calls = wait_for_notifications(&notifier, 1).await;
+        let card_text = &calls[0].1;
+        assert!(
+            card_text.contains("1111111111111111111111111111111111111111"),
+            "card must display pinned sha1: {card_text}"
+        );
+
+        // Before/at approval time, upstream PR head has moved to sha2 (2222...2222).
+        let _ = f.app.hold.approve(&id, "alice").await;
+
+        until("head_sha_mismatch audit record", || {
+            audit_records(&f)
+                .iter()
+                .any(|r| r["request_id"] == id && r["transition"] == "head_sha_mismatch")
+        })
+        .await;
+
+        // Upstream MUST NEVER receive a PUT merge request for sha2!
+        let recorded = mock.recorded();
+        assert!(
+            !recorded.iter().any(|r| r.method == "PUT"),
+            "TOCTOU merge must fail closed and never send PUT: {recorded:?}"
+        );
     }
 }

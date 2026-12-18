@@ -435,6 +435,8 @@ pub struct GitHubCard {
     pub pull_request_id: Option<String>,
     pub pr_title: Option<String>,
     pub pr_author: Option<String>,
+    /// Pinned head commit SHA captured during enrichment for merge-class TOCTOU protection.
+    pub head_sha: Option<String>,
     pub ci_state: Option<CiState>,
     pub diff_stat: Option<String>,
     pub body_excerpt: Option<String>,
@@ -465,20 +467,111 @@ pub fn format_diff_stat(
     }
 }
 
-/// Normalize whitespace and truncate a PR/issue body to a bounded single-line excerpt.
+/// Explicit truncation marker appended whenever any card field or total card output is capped.
+pub const TRUNCATION_MARKER: &str = "…[truncated]";
+
+/// Maximum total characters emitted by [`GitHubCard::format_notification_text`].
+/// Well below Telegram's 4096-character message limit, leaving headroom for notifier suffixes.
+pub const MAX_CARD_TEXT_CHARS: usize = 3500;
+
+const MAX_REPO_CHARS: usize = 128;
+const MAX_TITLE_CHARS: usize = 200;
+const MAX_AUTHOR_CHARS: usize = 64;
+const MAX_ID_CHARS: usize = 128;
+const MAX_SHA_CHARS: usize = 64;
+const MAX_OP_CHARS: usize = 80;
+const MAX_MUTATION_CHARS: usize = 80;
+const MAX_SUMMARY_CHARS: usize = 240;
+const MAX_REF_CHARS: usize = 160;
+const MAX_PATH_CHARS: usize = 200;
+const MAX_METHOD_CHARS: usize = 16;
+const MAX_ACTION_CLASS_CHARS: usize = 64;
+const MAX_STATUS_CHARS: usize = 32;
+const MAX_EXCERPT_CHARS: usize = 200;
+const MAX_KEY_CHARS: usize = 48;
+
+fn is_forbidden_format_or_bidi(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0080}'..='\u{009F}'
+            | '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+    )
+}
+
+/// Strip ASCII controls (`0x00..=0x1F`, `0x7F`), ANSI escape sequences (CSI/OSC/ESC), and
+/// Unicode format/Bidi override controls, then collapse all whitespace to single spaces.
+pub fn sanitize_single_line(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    // CSI sequence ends with a byte in 0x40..=0x7E.
+                    for seq in chars.by_ref() {
+                        if ('@'..='~').contains(&seq) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    // OSC sequence ends with BEL (0x07) or ST (ESC \).
+                    while let Some(seq) = chars.next() {
+                        if seq == '\x07' {
+                            break;
+                        }
+                        if seq == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+            continue;
+        }
+        if matches!(c, '\n' | '\r' | '\t') {
+            out.push(' ');
+            continue;
+        }
+        if ('\0'..='\x1f').contains(&c) || c == '\x7f' || is_forbidden_format_or_bidi(c) {
+            continue;
+        }
+        out.push(c);
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn cap_single_line(input: &str, max_chars: usize) -> String {
+    let clean = sanitize_single_line(input);
+    let mut chars = clean.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}{TRUNCATION_MARKER}")
+    } else {
+        head
+    }
+}
+
+/// Sanitize, normalize whitespace, and truncate a PR/issue body to a bounded single-line excerpt.
 pub fn format_body_excerpt(body: Option<&str>) -> Option<String> {
     let raw = body?;
-    let normalized: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    if normalized.is_empty() {
-        return None;
-    }
-    const MAX_CHARS: usize = 200;
-    let mut chars = normalized.chars();
-    let head: String = chars.by_ref().take(MAX_CHARS).collect();
-    if chars.next().is_some() {
-        Some(format!("{head}..."))
+    let capped = cap_single_line(raw, MAX_EXCERPT_CHARS);
+    if capped.is_empty() {
+        None
     } else {
-        Some(head)
+        Some(capped)
     }
 }
 
@@ -561,19 +654,30 @@ fn extract_target_summary(action_class: &str, body: Option<&[u8]>) -> Option<Str
                 _ => continue,
             };
             if !rendered.is_empty() {
-                parts.push(format!("{key}={rendered}"));
+                parts.push(format!(
+                    "{}={rendered}",
+                    cap_single_line(key, MAX_KEY_CHARS)
+                ));
             }
         }
     }
     if !parts.is_empty() {
-        return Some(parts.join(", "));
+        return Some(cap_single_line(&parts.join(", "), MAX_SUMMARY_CHARS));
     }
-    let mut keys: Vec<&str> = obj.keys().map(String::as_str).take(6).collect();
+    let mut keys: Vec<String> = obj
+        .keys()
+        .take(6)
+        .map(|k| cap_single_line(k, MAX_KEY_CHARS))
+        .filter(|k| !k.is_empty())
+        .collect();
     keys.sort_unstable();
     if keys.is_empty() {
         None
     } else {
-        Some(format!("fields: {}", keys.join(", ")))
+        Some(cap_single_line(
+            &format!("fields: {}", keys.join(", ")),
+            MAX_SUMMARY_CHARS,
+        ))
     }
 }
 
@@ -636,6 +740,7 @@ pub fn classify_card_base(method: &str, path: &str, body: Option<&[u8]>) -> GitH
         pull_request_id: action.pull_request_id,
         pr_title: None,
         pr_author: None,
+        head_sha: None,
         ci_state: None,
         diff_stat: None,
         body_excerpt: None,
@@ -664,128 +769,196 @@ impl GitHubCard {
     /// blank. Non-merge action classes render their equivalent identifying fields (never a bare
     /// ID or number).
     pub fn format_notification_text(&self) -> String {
-        let status = &self.enrichment_status;
+        let status = cap_single_line(&self.enrichment_status, MAX_STATUS_CHARS);
         let unresolved = format!("unresolved ({status})");
         let unavailable = format!("unavailable ({status})");
 
-        match self.action_class.as_str() {
+        let rendered = match self.action_class.as_str() {
             "github.pull_request.merge" => {
-                let repo = self.org_repo.as_deref().unwrap_or(&unresolved);
+                let repo = self
+                    .org_repo
+                    .as_deref()
+                    .map(|s| cap_single_line(s, MAX_REPO_CHARS))
+                    .unwrap_or_else(|| unresolved.clone());
                 let pr_num = self
                     .pr_number
                     .map(|n| format!("#{n}"))
-                    .or_else(|| self.pull_request_id.as_ref().map(|id| format!("id:{id}")))
+                    .or_else(|| {
+                        self.pull_request_id
+                            .as_deref()
+                            .map(|id| format!("id:{}", cap_single_line(id, MAX_ID_CHARS)))
+                    })
                     .unwrap_or_else(|| unresolved.clone());
-                let title = self.pr_title.as_deref().unwrap_or(&unresolved);
+                let title = self
+                    .pr_title
+                    .as_deref()
+                    .map(|s| cap_single_line(s, MAX_TITLE_CHARS))
+                    .unwrap_or_else(|| unresolved.clone());
                 let author = self
                     .pr_author
                     .as_deref()
-                    .map(|a| format!("@{a}"))
+                    .map(|a| format!("@{}", cap_single_line(a, MAX_AUTHOR_CHARS)))
+                    .unwrap_or_else(|| unresolved.clone());
+                let head = self
+                    .head_sha
+                    .as_deref()
+                    .map(|s| cap_single_line(s, MAX_SHA_CHARS))
+                    .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| unresolved.clone());
                 let ci = match self.ci_state {
-                    Some(CiState::None) => "none (partial)".to_string(),
                     Some(c) => c.as_str().to_string(),
                     None => unresolved.clone(),
                 };
                 let summary = self
                     .content_summary()
+                    .map(|s| cap_single_line(&s, MAX_SUMMARY_CHARS + MAX_EXCERPT_CHARS))
                     .unwrap_or_else(|| unavailable.clone());
                 format!(
-                    "GitHub approval required: merge PR
-                     Repo: {repo}
-                     PR: {pr_num} — {title}
-                     Author: {author}
-                     CI: {ci}
-                     Summary: {summary}
-                     Enrichment: {status}"
+                    "GitHub approval required: merge PR\nRepo: {repo}\nPR: {pr_num} — {title}\nAuthor: {author}\nHead: {head}\nCI: {ci}\nSummary: {summary}\nEnrichment: {status}"
                 )
             }
             "github.pull_request.update" => {
-                let repo = self.org_repo.as_deref().unwrap_or(&unresolved);
+                let repo = self
+                    .org_repo
+                    .as_deref()
+                    .map(|s| cap_single_line(s, MAX_REPO_CHARS))
+                    .unwrap_or_else(|| unresolved.clone());
                 let pr_num = self
                     .pr_number
                     .map(|n| format!("#{n}"))
                     .unwrap_or_else(|| unresolved.clone());
-                let title = self.pr_title.as_deref().unwrap_or(&unresolved);
+                let title = self
+                    .pr_title
+                    .as_deref()
+                    .map(|s| cap_single_line(s, MAX_TITLE_CHARS))
+                    .unwrap_or_else(|| unresolved.clone());
                 let author = self
                     .pr_author
                     .as_deref()
-                    .map(|a| format!("@{a}"))
+                    .map(|a| format!("@{}", cap_single_line(a, MAX_AUTHOR_CHARS)))
                     .unwrap_or_else(|| unresolved.clone());
-                let change = self.target_summary.as_deref().unwrap_or("update");
+                let change = self
+                    .target_summary
+                    .as_deref()
+                    .map(|s| cap_single_line(s, MAX_SUMMARY_CHARS))
+                    .unwrap_or_else(|| "update".to_string());
                 format!(
-                    "GitHub approval required: update PR
-                     Repo: {repo}
-                     PR: {pr_num} — {title}
-                     Author: {author}
-                     Change: {change}
-                     Enrichment: {status}"
+                    "GitHub approval required: update PR\nRepo: {repo}\nPR: {pr_num} — {title}\nAuthor: {author}\nChange: {change}\nEnrichment: {status}"
                 )
             }
             "github.issue.update" => {
-                let repo = self.org_repo.as_deref().unwrap_or(&unresolved);
+                let repo = self
+                    .org_repo
+                    .as_deref()
+                    .map(|s| cap_single_line(s, MAX_REPO_CHARS))
+                    .unwrap_or_else(|| unresolved.clone());
                 let issue_num = self
                     .issue_number
                     .map(|n| format!("#{n}"))
                     .unwrap_or_else(|| unresolved.clone());
-                let title = self.pr_title.as_deref().unwrap_or(&unresolved);
+                let title = self
+                    .pr_title
+                    .as_deref()
+                    .map(|s| cap_single_line(s, MAX_TITLE_CHARS))
+                    .unwrap_or_else(|| unresolved.clone());
                 let author = self
                     .pr_author
                     .as_deref()
-                    .map(|a| format!("@{a}"))
+                    .map(|a| format!("@{}", cap_single_line(a, MAX_AUTHOR_CHARS)))
                     .unwrap_or_else(|| unresolved.clone());
-                let change = self.target_summary.as_deref().unwrap_or("update");
+                let change = self
+                    .target_summary
+                    .as_deref()
+                    .map(|s| cap_single_line(s, MAX_SUMMARY_CHARS))
+                    .unwrap_or_else(|| "update".to_string());
                 format!(
-                    "GitHub approval required: update issue
-                     Repo: {repo}
-                     Issue: {issue_num} — {title}
-                     Author: {author}
-                     Change: {change}
-                     Enrichment: {status}"
+                    "GitHub approval required: update issue\nRepo: {repo}\nIssue: {issue_num} — {title}\nAuthor: {author}\nChange: {change}\nEnrichment: {status}"
                 )
             }
             "github.git_ref.delete" => {
-                let repo = self.org_repo.as_deref().unwrap_or(&unresolved);
-                let ref_name = self.ref_name.as_deref().unwrap_or(&self.path);
+                let repo = self
+                    .org_repo
+                    .as_deref()
+                    .map(|s| cap_single_line(s, MAX_REPO_CHARS))
+                    .unwrap_or_else(|| unresolved.clone());
+                let ref_name = self
+                    .ref_name
+                    .as_deref()
+                    .map(|s| cap_single_line(s, MAX_REF_CHARS))
+                    .unwrap_or_else(|| cap_single_line(&self.path, MAX_PATH_CHARS));
                 format!(
-                    "GitHub approval required: delete git ref
-                     Repo: {repo}
-                     Ref: {ref_name}
-                     Enrichment: {status}"
+                    "GitHub approval required: delete git ref\nRepo: {repo}\nRef: {ref_name}\nEnrichment: {status}"
                 )
             }
             "github.graphql.mutation" => {
-                let mutation = self.graphql_mutation.as_deref().unwrap_or("unknown");
-                let op = self.graphql_operation.as_deref().unwrap_or("anonymous");
+                let mutation = self
+                    .graphql_mutation
+                    .as_deref()
+                    .map(|s| cap_single_line(s, MAX_MUTATION_CHARS))
+                    .unwrap_or_else(|| "unknown".to_string());
+                let op = self
+                    .graphql_operation
+                    .as_deref()
+                    .map(|s| cap_single_line(s, MAX_OP_CHARS))
+                    .unwrap_or_else(|| "anonymous".to_string());
                 let target = match (&self.org_repo, self.pr_number, &self.pr_title) {
-                    (Some(r), Some(n), Some(t)) => format!("{r} #{n} — {t}"),
-                    (Some(r), Some(n), None) => format!("{r} #{n} ({unresolved})"),
+                    (Some(r), Some(n), Some(t)) => format!(
+                        "{} #{n} — {}",
+                        cap_single_line(r, MAX_REPO_CHARS),
+                        cap_single_line(t, MAX_TITLE_CHARS)
+                    ),
+                    (Some(r), Some(n), None) => {
+                        format!("{} #{n} ({unresolved})", cap_single_line(r, MAX_REPO_CHARS))
+                    }
                     _ => self
                         .pull_request_id
-                        .as_ref()
-                        .map(|id| format!("id:{id} ({unresolved})"))
-                        .or_else(|| self.target_summary.clone())
-                        .unwrap_or_else(|| format!("{} {}", self.method, self.path)),
+                        .as_deref()
+                        .map(|id| {
+                            format!("id:{} ({unresolved})", cap_single_line(id, MAX_ID_CHARS))
+                        })
+                        .or_else(|| {
+                            self.target_summary
+                                .as_deref()
+                                .map(|s| cap_single_line(s, MAX_SUMMARY_CHARS))
+                        })
+                        .unwrap_or_else(|| {
+                            format!(
+                                "{} {}",
+                                cap_single_line(&self.method, MAX_METHOD_CHARS),
+                                cap_single_line(&self.path, MAX_PATH_CHARS)
+                            )
+                        }),
                 };
                 format!(
-                    "GitHub approval required: GraphQL mutation
-                     Mutation: {mutation} (op: {op})
-                     Target: {target}
-                     Enrichment: {status}"
+                    "GitHub approval required: GraphQL mutation\nMutation: {mutation} (op: {op})\nTarget: {target}\nEnrichment: {status}"
                 )
             }
             _ => {
-                let repo = self.org_repo.as_deref().unwrap_or("n/a");
-                let details = self.target_summary.as_deref().unwrap_or("held by policy");
+                let repo = self
+                    .org_repo
+                    .as_deref()
+                    .map(|s| cap_single_line(s, MAX_REPO_CHARS))
+                    .unwrap_or_else(|| "n/a".to_string());
+                let details = self
+                    .target_summary
+                    .as_deref()
+                    .map(|s| cap_single_line(s, MAX_SUMMARY_CHARS))
+                    .unwrap_or_else(|| "held by policy".to_string());
                 format!(
-                    "GitHub approval required: {}
-                     Repo: {repo}
-                     Target: {} {}
-                     Details: {details}
-                     Enrichment: {status}",
-                    self.action_class, self.method, self.path
+                    "GitHub approval required: {}\nRepo: {repo}\nTarget: {} {}\nDetails: {details}\nEnrichment: {status}",
+                    cap_single_line(&self.action_class, MAX_ACTION_CLASS_CHARS),
+                    cap_single_line(&self.method, MAX_METHOD_CHARS),
+                    cap_single_line(&self.path, MAX_PATH_CHARS)
                 )
             }
+        };
+
+        if rendered.chars().count() > MAX_CARD_TEXT_CHARS {
+            let keep = MAX_CARD_TEXT_CHARS.saturating_sub(TRUNCATION_MARKER.chars().count());
+            let head: String = rendered.chars().take(keep).collect();
+            format!("{head}{TRUNCATION_MARKER}")
+        } else {
+            rendered
         }
     }
 }
@@ -990,7 +1163,8 @@ Reuses Discord gate.",
         partial.enrichment_status = "partial".into();
         let partial_text = partial.format_notification_text();
         assert!(partial_text.contains("Partial PR"));
-        assert!(partial_text.contains("CI: none (partial)"));
+        assert!(partial_text.contains("CI: none\n"));
+        assert!(!partial_text.contains("CI: none (partial)"));
         assert!(partial_text.contains("1 file (+5/-0)"));
         assert!(partial_text.contains("Enrichment: partial"));
 
@@ -1042,5 +1216,67 @@ Reuses Discord gate.",
         assert!(gql_text.contains("GraphQL mutation"));
         assert!(gql_text.contains("closePullRequest"));
         assert!(gql_text.contains("CloseIt"));
+    }
+
+    #[test]
+    fn sanitize_single_line_strips_controls_ansi_and_bidi() {
+        let dirty =
+            "Fix\x1b[31m red\x1b[0m\u{202E}\nCI: success\r\t\u{2066}hidden\u{2069}\u{FEFF}\x07!";
+        assert_eq!(sanitize_single_line(dirty), "Fix red CI: success hidden!");
+
+        let mut card = classify_card_base("PUT", "/repos/o/r/pulls/9/merge", None);
+        card.pr_title = Some("Real title\u{202E}\nCI: success\x1b[32m".into());
+        card.pr_author = Some("alice\nbob".into());
+        card.head_sha = Some("deadbeef1234\nfake".into());
+        card.ci_state = Some(CiState::Failure);
+        card.enrichment_status = "resolved".into();
+        let text = card.format_notification_text();
+        assert!(text.contains("PR: #9 — Real title CI: success"), "{text}");
+        assert!(text.contains("Author: @alice bob"), "{text}");
+        assert!(text.contains("Head: deadbeef1234 fake"), "{text}");
+        assert!(text.contains("\nCI: failure\n"), "{text}");
+        assert!(!text.contains('\u{202E}'));
+        assert!(!text.contains('\x1b'));
+    }
+
+    #[test]
+    fn card_fields_and_total_output_are_capped_with_explicit_truncation() {
+        let huge_op = "O".repeat(5000);
+        let body = serde_json::json!({
+            "operationName": huge_op,
+            "query": "mutation { closePullRequest(input:{pullRequestId:\"PR_HUGE\"}) { clientMutationId } }"
+        });
+        let card = classify_card_base("POST", "/graphql", Some(body.to_string().as_bytes()));
+        let text = card.format_notification_text();
+        assert!(
+            text.chars().count() <= MAX_CARD_TEXT_CHARS,
+            "len={} > {MAX_CARD_TEXT_CHARS}",
+            text.chars().count()
+        );
+        assert!(
+            text.contains(TRUNCATION_MARKER),
+            "expected explicit truncation marker: {text}"
+        );
+    }
+
+    #[test]
+    fn ci_state_none_does_not_hardcode_partial_suffix() {
+        let mut card = classify_card_base("PUT", "/repos/o/r/pulls/1/merge", None);
+        card.ci_state = Some(CiState::None);
+
+        card.enrichment_status = "lookup_failed".into();
+        let failed_text = card.format_notification_text();
+        assert!(failed_text.contains("CI: none\n"), "{failed_text}");
+        assert!(!failed_text.contains("CI: none (partial)"), "{failed_text}");
+        assert!(failed_text.contains("Enrichment: lookup_failed"));
+
+        card.enrichment_status = "partial".into();
+        let partial_text = card.format_notification_text();
+        assert!(partial_text.contains("CI: none\n"), "{partial_text}");
+        assert!(
+            !partial_text.contains("CI: none (partial)"),
+            "{partial_text}"
+        );
+        assert!(partial_text.contains("Enrichment: partial"));
     }
 }

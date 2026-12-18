@@ -120,6 +120,7 @@ pub enum Decision {
     Approved {
         approver: String,
         confirm: ConfirmTx,
+        github_card: Option<Box<ap_core::github::GitHubCard>>,
     },
     Denied {
         approver: String,

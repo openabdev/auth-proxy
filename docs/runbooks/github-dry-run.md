@@ -54,10 +54,9 @@ graphql_mutations = ["mergePullRequest"]
 
 ## Enrichment & Credential Scope
 
-- For `would_hold` events on merge actions, Sentinel performs a single read-only background lookup (`GET /repos/{owner}/{repo}/pulls/{n}` + commit status/check-runs for REST, or `POST /graphql` `node(id:)` with `statusCheckRollup` for GraphQL `mergePullRequest`) within a 2s timeout against the exact configured route upstream.
-- The caller's `Authorization` header is forwarded solely to that configured upstream for this lookup (marked sensitive, never retained, logged, or sent elsewhere).
-- `ci_state` is normalized across both REST and GraphQL to lowercase `success | failure | pending | error | none`. Incomplete REST evidence never reports `success`.
-- `enrichment_status` is recorded explicitly on every `would_hold` event: `"resolved"`, `"partial"`, `"no_id"`, `"lookup_failed"`, or `"not_applicable"`.
+- Caller `Authorization` headers are **never** used or forwarded for PR enrichment.
+- Until a proxy-owned read-only credential is configured, merge `would_hold` events degrade explicitly to `enrichment_status = "no_credential"` (with `pr_title`, `pr_author`, and `ci_state` as `null`), or `"no_id"` when no PR identifier is present in a GraphQL `mergePullRequest` payload, and `"not_applicable"` for non-merge holds.
+- `ci_state` (when populated) is normalized across both REST and GraphQL to lowercase `success | failure | pending | error | none`.
 
 ## Dry-Run Exit-Criteria Audit Query
 

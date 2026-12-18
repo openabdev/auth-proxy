@@ -149,113 +149,8 @@ async fn serve(
             .iter()
             .map(|(n, v)| (n.as_str().to_string(), v.as_bytes().to_vec()))
             .collect(),
-        body: body.clone(),
+        body,
     });
-    if parts.method == hyper::Method::POST
-        && parts.uri.path() == "/graphql"
-        && body.windows(13).any(|w| w == b"PR_enrich_123")
-        && body.windows(4).any(|w| w == b"node")
-    {
-        return Ok(hyper::Response::builder()
-            .status(200)
-            .header("content-type", "application/json")
-            .body(full(
-                r#"{"data":{"node":{"number":42,"title":"GraphQL Merge PR","author":{"login":"pahud"},"repository":{"nameWithOwner":"enrich-org/enrich-repo"},"commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"SUCCESS"}}}]}}}}"#,
-            ))
-            .unwrap());
-    }
-    if parts.method == hyper::Method::GET
-        && (parts.uri.path().starts_with("/repos/pag-fail/")
-            || parts.uri.path().starts_with("/repos/pag-pend/")
-            || parts.uri.path().starts_with("/repos/pag-trunc/"))
-    {
-        let p = parts.uri.path();
-        let q = parts.uri.query().unwrap_or("");
-        if p.ends_with("/pulls/7") {
-            return Ok(hyper::Response::builder()
-                .status(200)
-                .header("content-type", "application/json")
-                .body(full(
-                    r#"{"title":"Paginated PR","user":{"login":"pahud"},"head":{"sha":"sha1"}}"#,
-                ))
-                .unwrap());
-        }
-        if p.ends_with("/commits/sha1/status") {
-            return Ok(hyper::Response::builder()
-                .status(200)
-                .header("content-type", "application/json")
-                .body(full(r#"{"state":"success","total_count":1}"#))
-                .unwrap());
-        }
-        if p.ends_with("/commits/sha1/check-runs") {
-            if q.contains("page=2") {
-                if p.starts_with("/repos/pag-trunc/") {
-                    return Ok(hyper::Response::builder()
-                        .status(500)
-                        .body(full("upstream error"))
-                        .unwrap());
-                }
-                let run = if p.starts_with("/repos/pag-fail/") {
-                    r#"{"check_runs":[{"status":"completed","conclusion":"failure"}],"total_count":31}"#
-                } else {
-                    r#"{"check_runs":[{"status":"in_progress","conclusion":null}],"total_count":31}"#
-                };
-                return Ok(hyper::Response::builder()
-                    .status(200)
-                    .header("content-type", "application/json")
-                    .body(full(run))
-                    .unwrap());
-            }
-            let green_runs: Vec<&str> =
-                vec![r#"{"status":"completed","conclusion":"success"}"#; 30];
-            let body_json = format!(
-                r#"{{"total_count":31,"check_runs":[{}]}}"#,
-                green_runs.join(",")
-            );
-            let next_link = format!("<{p}?per_page=30&page=2>; rel=\"next\"");
-            return Ok(hyper::Response::builder()
-                .status(200)
-                .header("content-type", "application/json")
-                .header("link", next_link)
-                .body(
-                    Full::new(Bytes::from(body_json))
-                        .map_err(|never: Infallible| match never {})
-                        .boxed_unsync(),
-                )
-                .unwrap());
-        }
-    }
-    if parts.method == hyper::Method::GET
-        && parts.uri.path() == "/repos/enrich-org/enrich-repo/pulls/7"
-    {
-        return Ok(hyper::Response::builder()
-            .status(200)
-            .header("content-type", "application/json")
-            .body(full(
-                r#"{"title":"Ship Phase 2","user":{"login":"pahud"},"head":{"sha":"abc123"}}"#,
-            ))
-            .unwrap());
-    }
-    if parts.method == hyper::Method::GET
-        && parts.uri.path() == "/repos/enrich-org/enrich-repo/commits/abc123/status"
-    {
-        return Ok(hyper::Response::builder()
-            .status(200)
-            .header("content-type", "application/json")
-            .body(full(r#"{"state":"success","total_count":1}"#))
-            .unwrap());
-    }
-    if parts.method == hyper::Method::GET
-        && parts.uri.path() == "/repos/enrich-org/enrich-repo/commits/abc123/check-runs"
-    {
-        return Ok(hyper::Response::builder()
-            .status(200)
-            .header("content-type", "application/json")
-            .body(full(
-                r#"{"check_runs":[{"status":"completed","conclusion":"success"}]}"#,
-            ))
-            .unwrap());
-    }
     match tail.as_str() {
         "teapot" => Ok(hyper::Response::builder()
             .status(418)
@@ -3594,7 +3489,7 @@ graphql_mutations = ["mergePullRequest"]
     }
 
     #[tokio::test]
-    async fn dry_run_rest_merge_forwards_and_emits_enriched_would_hold_without_leaking_auth() {
+    async fn dry_run_rest_merge_forwards_and_emits_would_hold_never_uses_caller_auth() {
         let (mock, f) = setup_dry_run(true).await;
 
         let mut req = f
@@ -3614,11 +3509,15 @@ graphql_mutations = ["mergePullRequest"]
         assert_eq!(p.status.as_u16(), 200);
         assert_eq!(f.held_ids().len(), 0);
 
-        // Upstream received the forwarded PUT merge request intact
+        // Upstream received ONLY the forwarded PUT merge request; caller Authorization header
+        // was NEVER used for any background enrichment GET lookup.
         let recorded = mock.recorded();
-        assert!(recorded
-            .iter()
-            .any(|r| r.method == "PUT" && r.uri == "/repos/enrich-org/enrich-repo/pulls/7/merge"));
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].method, "PUT");
+        assert_eq!(
+            recorded[0].uri,
+            "/repos/enrich-org/enrich-repo/pulls/7/merge"
+        );
 
         let events = wait_for_would_hold_lines(&f, 1).await;
         assert_eq!(events.len(), 1);
@@ -3629,10 +3528,10 @@ graphql_mutations = ["mergePullRequest"]
         assert_eq!(ev["action_class"], "github.pull_request.merge");
         assert_eq!(ev["org_repo"], "enrich-org/enrich-repo");
         assert_eq!(ev["pr_number"], 7);
-        assert_eq!(ev["pr_title"], "Ship Phase 2");
-        assert_eq!(ev["pr_author"], "pahud");
-        assert_eq!(ev["ci_state"], "success");
-        assert_eq!(ev["enrichment_status"], "resolved");
+        assert!(ev["pr_title"].is_null());
+        assert!(ev["pr_author"].is_null());
+        assert!(ev["ci_state"].is_null());
+        assert_eq!(ev["enrichment_status"], "no_credential");
 
         // Credentials / auth headers never reach any audit record
         let audit_text = String::from_utf8_lossy(&f.audit.lock().unwrap()).into_owned();
@@ -3640,31 +3539,8 @@ graphql_mutations = ["mergePullRequest"]
     }
 
     #[tokio::test]
-    async fn dry_run_enrichment_failure_degrades_to_sparser_event_never_drops() {
-        let (_mock, f) = setup_dry_run(true).await;
-
-        let req = f
-            .builder(&f.key, "PUT", "/discord/repos/other/repo/pulls/9/merge")
-            .body(Body::empty())
-            .unwrap();
-        let (p, _) = f.send(req).await.unwrap();
-        assert_eq!(p.status.as_u16(), 200);
-
-        let events = wait_for_would_hold_lines(&f, 1).await;
-        assert_eq!(events.len(), 1);
-        let ev = &events[0];
-        assert_eq!(ev["action_class"], "github.pull_request.merge");
-        assert_eq!(ev["org_repo"], "other/repo");
-        assert_eq!(ev["pr_number"], 9);
-        assert!(ev["pr_title"].is_null());
-        assert!(ev["pr_author"].is_null());
-        assert!(ev["ci_state"].is_null());
-        assert_eq!(ev["enrichment_status"], "lookup_failed");
-    }
-
-    #[tokio::test]
     async fn dry_run_graphql_merge_and_errors_emit_would_hold_while_non_merge_allows() {
-        let (_mock, f) = setup_dry_run(true).await;
+        let (mock, f) = setup_dry_run(true).await;
 
         // 1. Non-merge GraphQL query -> forwarded, allow audit, NO would_hold
         let req_q = f
@@ -3675,18 +3551,23 @@ graphql_mutations = ["mergePullRequest"]
         let (p, _) = f.send(req_q).await.unwrap();
         assert_eq!(p.status.as_u16(), 200);
 
-        // 2. GraphQL mergePullRequest with pullRequestId -> forwarded + node(id:) enriched
-        let req_m_enriched = f
+        // 2. GraphQL mergePullRequest with pullRequestId and caller Authorization ->
+        //    forwarded, emits would_hold with no_credential, NEVER uses caller auth for node(id:)
+        let mut req_m_with_id = f
             .builder(&f.key, "POST", "/discord/graphql")
             .header("content-type", "application/json")
             .body(Body::from(
                 r#"{"operationName":"GetViewer","query":"mutation GetViewer { mergePullRequest(input: {pullRequestId: \"PR_enrich_123\"}) { clientMutationId } }"}"#,
             ))
             .unwrap();
-        let (p, _) = f.send(req_m_enriched).await.unwrap();
+        req_m_with_id.headers_mut().insert(
+            "authorization",
+            "Bearer ghp_graphql_caller_secret".parse().unwrap(),
+        );
+        let (p, _) = f.send(req_m_with_id).await.unwrap();
         assert_eq!(p.status.as_u16(), 200);
 
-        // 3. GraphQL mergePullRequest without pullRequestId -> forwarded + explicit unresolved
+        // 3. GraphQL mergePullRequest without pullRequestId -> forwarded + explicit no_id
         let req_m_unresolved = f
             .builder(&f.key, "POST", "/discord/graphql")
             .header("content-type", "application/json")
@@ -3706,30 +3587,38 @@ graphql_mutations = ["mergePullRequest"]
         let (p, _) = f.send(req_err).await.unwrap();
         assert_eq!(p.status.as_u16(), 200);
 
+        // Only the 4 forwarded POST /graphql requests reached upstream (no enrichment node(id:) call).
+        let recorded = mock.recorded();
+        assert_eq!(recorded.len(), 4);
+        assert!(recorded
+            .iter()
+            .all(|r| r.method == "POST" && r.uri == "/graphql"));
+
         let events = wait_for_would_hold_lines(&f, 3).await;
         assert_eq!(events.len(), 3);
-        let enriched = events
+        let no_cred = events
             .iter()
-            .find(|e| e["enrichment_status"] == "resolved")
-            .expect("enriched GraphQL would_hold");
-        assert_eq!(enriched["action_class"], "github.pull_request.merge");
-        assert_eq!(enriched["org_repo"], "enrich-org/enrich-repo");
-        assert_eq!(enriched["pr_number"], 42);
-        assert_eq!(enriched["pr_title"], "GraphQL Merge PR");
-        assert_eq!(enriched["pr_author"], "pahud");
-        assert_eq!(enriched["ci_state"], "success");
+            .find(|e| e["enrichment_status"] == "no_credential")
+            .expect("no_credential GraphQL would_hold");
+        assert_eq!(no_cred["action_class"], "github.pull_request.merge");
+        assert!(no_cred["pr_title"].is_null());
+        assert!(no_cred["pr_author"].is_null());
+        assert!(no_cred["ci_state"].is_null());
 
-        let unresolved = events
+        let no_id = events
             .iter()
             .find(|e| e["enrichment_status"] == "no_id")
             .expect("no_id GraphQL would_hold");
-        assert_eq!(unresolved["action_class"], "github.pull_request.merge");
+        assert_eq!(no_id["action_class"], "github.pull_request.merge");
 
         let err_ev = events
             .iter()
             .find(|e| e["action_class"] == "github.classification_error")
             .expect("classification_error would_hold");
         assert_eq!(err_ev["enrichment_status"], "not_applicable");
+
+        let audit_text = String::from_utf8_lossy(&f.audit.lock().unwrap()).into_owned();
+        assert!(!audit_text.contains("ghp_graphql_caller_secret"));
     }
 
     #[tokio::test]
@@ -3744,128 +3633,5 @@ graphql_mutations = ["mergePullRequest"]
         assert_eq!(p.status.as_u16(), 200);
         let audit_text = String::from_utf8_lossy(&f.audit.lock().unwrap()).into_owned();
         assert!(!audit_text.contains("\"would_hold\""));
-    }
-
-    #[tokio::test]
-    async fn dry_run_rest_paginated_check_runs_never_false_greens() {
-        let (_mock, f) = setup_dry_run(true).await;
-
-        let req_fail = f
-            .builder(&f.key, "PUT", "/discord/repos/pag-fail/repo/pulls/7/merge")
-            .header("content-type", "application/json")
-            .body(Body::from(r#"{}"#))
-            .unwrap();
-        let (p, _) = f.send(req_fail).await.unwrap();
-        assert_eq!(p.status.as_u16(), 200);
-
-        let req_pend = f
-            .builder(&f.key, "PUT", "/discord/repos/pag-pend/repo/pulls/7/merge")
-            .header("content-type", "application/json")
-            .body(Body::from(r#"{}"#))
-            .unwrap();
-        let (p, _) = f.send(req_pend).await.unwrap();
-        assert_eq!(p.status.as_u16(), 200);
-
-        let req_trunc = f
-            .builder(&f.key, "PUT", "/discord/repos/pag-trunc/repo/pulls/7/merge")
-            .header("content-type", "application/json")
-            .body(Body::from(r#"{}"#))
-            .unwrap();
-        let (p, _) = f.send(req_trunc).await.unwrap();
-        assert_eq!(p.status.as_u16(), 200);
-
-        let events = wait_for_would_hold_lines(&f, 3).await;
-        let fail_ev = events
-            .iter()
-            .find(|e| e["org_repo"] == "pag-fail/repo")
-            .unwrap();
-        assert_eq!(fail_ev["ci_state"], "failure");
-
-        let pend_ev = events
-            .iter()
-            .find(|e| e["org_repo"] == "pag-pend/repo")
-            .unwrap();
-        assert_eq!(pend_ev["ci_state"], "pending");
-
-        let trunc_ev = events
-            .iter()
-            .find(|e| e["org_repo"] == "pag-trunc/repo")
-            .unwrap();
-        assert_eq!(trunc_ev["ci_state"], "pending");
-        assert_ne!(trunc_ev["ci_state"], "success");
-    }
-
-    #[test]
-    fn resolve_next_check_runs_url_handles_default_port_and_rejects_foreign_origins() {
-        let cfg = ap_core::config::load(
-            r#"
-version = 1
-[listen]
-proxy = "127.0.0.1:8443"
-[limits]
-max_body_bytes = 65536
-[passthrough]
-public_authority = "gate.example.test"
-[[identity]]
-name = "muse"
-caller_key_sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-[[route]]
-name = "github"
-host = "api.github.com"
-mode = "passthrough"
-dry_run = true
-[[grant]]
-identity = "muse"
-route = "github"
-methods = ["GET"]
-paths = ["/"]
-"#,
-        )
-        .unwrap();
-        let route = &cfg.routes[0];
-        assert_eq!(route.port, 443);
-
-        // Real GitHub Link header omits :443 -> must match route host:443
-        let gh_next =
-            "https://api.github.com/repositories/123456/commits/abc/check-runs?per_page=100&page=2";
-        assert_eq!(
-            super::super::resolve_next_check_runs_url(route, gh_next).as_deref(),
-            Some(gh_next)
-        );
-        // Case-insensitive host matches
-        let gh_upper = "https://API.GITHUB.COM/repositories/123456/commits/abc/check-runs?page=2";
-        assert!(super::super::resolve_next_check_runs_url(route, gh_upper).is_some());
-        // Relative path resolves against route upstream
-        assert_eq!(
-            super::super::resolve_next_check_runs_url(
-                route,
-                "/repos/o/r/commits/abc/check-runs?page=2"
-            )
-            .as_deref(),
-            Some("https://api.github.com:443/repos/o/r/commits/abc/check-runs?page=2")
-        );
-
-        // Foreign host, mismatched port, or http scheme -> rejected (None)
-        assert_eq!(
-            super::super::resolve_next_check_runs_url(
-                route,
-                "https://evil.example.com/repositories/123456/commits/abc/check-runs?page=2"
-            ),
-            None
-        );
-        assert_eq!(
-            super::super::resolve_next_check_runs_url(
-                route,
-                "https://api.github.com:8443/repositories/123456/commits/abc/check-runs?page=2"
-            ),
-            None
-        );
-        assert_eq!(
-            super::super::resolve_next_check_runs_url(
-                route,
-                "http://api.github.com/repositories/123456/commits/abc/check-runs?page=2"
-            ),
-            None
-        );
     }
 }

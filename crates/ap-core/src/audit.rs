@@ -128,7 +128,8 @@ pub struct WouldHoldRec {
     pub pr_title: Option<String>,
     pub pr_author: Option<String>,
     pub ci_state: Option<crate::github::CiState>,
-    /// Explicit enrichment outcome: `"resolved"`, `"partial"`, `"unresolved"`, or `"not_applicable"`.
+    /// Explicit enrichment outcome: `"resolved"`, `"partial"`, `"no_credential"`, `"no_id"`,
+    /// `"lookup_failed"`, `"unresolved"`, or `"not_applicable"`.
     pub enrichment_status: Option<String>,
 }
 

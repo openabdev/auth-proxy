@@ -844,21 +844,32 @@ pub async fn handle(app: Arc<PtApp>, req: Request<Body>) -> Result<Response<Body
         }
     };
     if verdict == Verdict::Hold {
-        return hold_path::run(hold_path::Request {
-            app,
-            trail,
-            parts,
-            body,
-            prebuffered_body,
-            pt,
-            route,
-            generation: policy.generation,
-            rel: &rel,
-            identity: &identity_name,
-            drain,
-            token_admitted: pilot,
-        })
-        .await;
+        if route.dry_run {
+            emit_dry_run_would_hold(
+                &app,
+                route,
+                &identity_name,
+                parts.method.as_str(),
+                &rel,
+                prebuffered_body.as_deref(),
+            );
+        } else {
+            return hold_path::run(hold_path::Request {
+                app,
+                trail,
+                parts,
+                body,
+                prebuffered_body,
+                pt,
+                route,
+                generation: policy.generation,
+                rel: &rel,
+                identity: &identity_name,
+                drain,
+                token_admitted: pilot,
+            })
+            .await;
+        }
     }
 
     // 9. Declared length over the cap.
@@ -936,4 +947,50 @@ pub async fn handle(app: Arc<PtApp>, req: Request<Body>) -> Result<Response<Body
     *response.status_mut() = status;
     *response.headers_mut() = out_headers;
     Ok(response)
+}
+
+/// Emit a dry-run `would_hold` audit event without blocking, delay-failing, or mutating the
+/// forwarded request.
+///
+/// ## Enrichment credential scope (F4 Option A)
+/// Caller `Authorization` headers are NEVER used or forwarded for PR enrichment. When no
+/// proxy-owned read-only credential is configured, merge events degrade explicitly to
+/// `enrichment_status = "no_credential"` (or `"no_id"` when no PR identifier is present),
+/// and non-merge events record `"not_applicable"`.
+fn emit_dry_run_would_hold(
+    app: &Arc<PtApp>,
+    route: &ap_core::config::Route,
+    identity: &str,
+    method: &str,
+    rel: &str,
+    body: Option<&[u8]>,
+) {
+    let classified = ap_core::github::classify_request(method, rel, body);
+    let is_merge = classified.action_class == "github.pull_request.merge";
+    let has_pr_id = classified.pull_request_id.is_some()
+        || (classified.org_repo.is_some() && classified.pr_number.is_some());
+    let enrichment_status = if !is_merge {
+        "not_applicable"
+    } else if has_pr_id {
+        "no_credential"
+    } else {
+        "no_id"
+    };
+    let rec = ap_core::audit::WouldHoldRec {
+        event: "would_hold",
+        dry_run: true,
+        would_be_decision: "hold",
+        identity: identity.to_string(),
+        route: Some(route.name.clone()),
+        method: method.to_string(),
+        path: rel.to_string(),
+        action_class: classified.action_class,
+        org_repo: classified.org_repo,
+        pr_number: classified.pr_number,
+        pr_title: None,
+        pr_author: None,
+        ci_state: None,
+        enrichment_status: Some(enrichment_status.to_string()),
+    };
+    app.audit.write_would_hold(&rec);
 }

@@ -4923,4 +4923,116 @@ graphql_mutations = ["mergePullRequest", "closePullRequest"]
             "GraphQL TOCTOU merge must never forward mergePullRequest: {forwarded_merges:?}"
         );
     }
+
+    #[tokio::test]
+    async fn github_merge_card_enriches_and_pins_sha_without_notifier() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let proxy_tok = "ghp_proxy_readonly_no_notify";
+        let caller_tok = "ghp_caller_secret_no_notify";
+        let mock = Mock::start().await;
+
+        let dir = Scratch::new("gh_card_no_notify");
+        let tok_path = dir.path().join("github-readonly-token");
+        std::fs::write(&tok_path, format!("{proxy_tok}\n")).unwrap();
+        std::fs::set_permissions(&tok_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let port = mock.up.addr.port();
+        let tail = format!(
+            r#"
+[[route]]
+name = "github"
+host = "{HOST}"
+port = {port}
+mode = "passthrough"
+hold_mode = "async"
+async_hold_secs = 30
+enrichment_token_file = "{}"
+
+[[grant]]
+identity = "muse-pilot"
+route = "github"
+methods = ["PUT"]
+path_patterns = ["/repos/*/*/pulls/*/merge"]
+decision = "hold"
+"#,
+            tok_path.display()
+        );
+
+        let opts = Opts {
+            tail,
+            port: Some(if port == u16::MAX { port - 1 } else { port + 1 }),
+            notifier: None,
+            buttons: false,
+            ..Opts::default()
+        };
+        let f = Ht::with("phase3_gh_cards_no_notify", &mock.up, opts).await;
+        assert!(f.app.notifier.is_none());
+        assert!(f.app.approval_base.is_none());
+
+        let mut req = f
+            .builder(
+                &f.key,
+                "PUT",
+                "/github/repos/enrich-org/enrich-repo/pulls/7/merge",
+            )
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"commit_title":"Merge PR #7"}"#))
+            .unwrap();
+        req.headers_mut().insert(
+            "authorization",
+            format!("Bearer {caller_tok}").parse().unwrap(),
+        );
+
+        let (p, b) = f.send(req).await.unwrap();
+        assert_eq!(p.status.as_u16(), 202);
+        let accepted: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        let id = accepted["request_id"].as_str().unwrap().to_string();
+
+        until("github_card resolved without notifier", || {
+            f.app
+                .hold
+                .view(&id)
+                .and_then(|v| v.content)
+                .and_then(|c| c.github_card)
+                .is_some_and(|card| card.enrichment_status == "resolved")
+        })
+        .await;
+
+        let card = f
+            .app
+            .hold
+            .view(&id)
+            .and_then(|v| v.content)
+            .and_then(|c| c.github_card)
+            .expect("resolved github_card");
+        assert_eq!(card.enrichment_status, "resolved");
+        assert_eq!(card.head_sha.as_deref(), Some("abc123"));
+        assert_eq!(card.pr_title.as_deref(), Some("Ship Phase 2"));
+
+        assert_eq!(
+            f.app.hold.approve(&id, "alice").await,
+            ApproveResult::Success
+        );
+
+        until("completed audit record", || {
+            audit_records(&f)
+                .iter()
+                .any(|r| r["request_id"] == id && r["transition"] == "completed")
+        })
+        .await;
+
+        let recorded_after = mock.recorded();
+        let merge_put = recorded_after
+            .iter()
+            .find(|r| r.method == "PUT" && r.uri == "/repos/enrich-org/enrich-repo/pulls/7/merge")
+            .expect("expected forwarded merge PUT");
+        let merge_body: serde_json::Value =
+            serde_json::from_slice(&merge_put.body).expect("valid json merge body");
+        assert_eq!(
+            merge_body.get("sha").and_then(|v| v.as_str()),
+            Some("abc123"),
+            "forwarded REST merge must pin head sha even without notifier: {merge_body}"
+        );
+    }
 }

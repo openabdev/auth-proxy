@@ -160,7 +160,7 @@ async fn serve(
             .status(200)
             .header("content-type", "application/json")
             .body(full(
-                r#"{"data":{"node":{"number":42,"title":"GraphQL Merge PR","author":{"login":"pahud"},"repository":{"nameWithOwner":"enrich-org/enrich-repo"},"commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"SUCCESS"}}}]}}}}"#,
+                r#"{"data":{"node":{"number":42,"title":"GraphQL Merge PR","body":"Merge via GraphQL","additions":12,"deletions":4,"changedFiles":2,"author":{"login":"pahud"},"repository":{"nameWithOwner":"enrich-org/enrich-repo"},"commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"SUCCESS"}}}]}}}}"#,
             ))
             .unwrap());
     }
@@ -300,7 +300,7 @@ async fn serve(
             .status(200)
             .header("content-type", "application/json")
             .body(full(
-                r#"{"title":"Ship Phase 2","user":{"login":"pahud"},"head":{"sha":"abc123"}}"#,
+                r#"{"title":"Ship Phase 2","user":{"login":"pahud"},"head":{"sha":"abc123"},"additions":42,"deletions":10,"changed_files":3,"body":"Implement informed approval cards for held GitHub actions."}"#,
             ))
             .unwrap());
     }
@@ -4145,5 +4145,442 @@ enrichment_token_file = "{}"
         let cfg = ap_core::config::load(&text).unwrap();
         let err = super::load_enrichment_tokens(&cfg.routes).unwrap_err();
         assert!(err.contains("enrichment_token_file"), "got: {err}");
+    }
+}
+
+mod phase3_github_approval_cards {
+    use super::*;
+    use crate::hold::DenyResult;
+
+    async fn setup_github_async(
+        token: Option<&str>,
+        async_hold_secs: u64,
+    ) -> (Mock, Ht, Arc<MockNotifier>, Option<Scratch>) {
+        use std::os::unix::fs::PermissionsExt;
+        let mock = Mock::start().await;
+        let notifier = MockNotifier::new(false);
+
+        let (tok_line, scratch) = if let Some(tok) = token {
+            let dir = Scratch::new("gh_card_tok");
+            let tok_path = dir.path().join("github-readonly-token");
+            std::fs::write(&tok_path, format!("{tok}\n")).unwrap();
+            std::fs::set_permissions(&tok_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            (
+                format!("enrichment_token_file = \"{}\"\n", tok_path.display()),
+                Some(dir),
+            )
+        } else {
+            (String::new(), None)
+        };
+
+        let port = mock.up.addr.port();
+        let tail = format!(
+            r#"
+[[route]]
+name = "github"
+host = "{HOST}"
+port = {port}
+mode = "passthrough"
+hold_mode = "async"
+async_hold_secs = {async_hold_secs}
+{tok_line}
+[[grant]]
+identity = "muse-pilot"
+route = "github"
+methods = ["PUT"]
+path_patterns = ["/repos/*/*/pulls/*/merge"]
+decision = "hold"
+
+[[grant]]
+identity = "muse-pilot"
+route = "github"
+methods = ["PATCH"]
+path_patterns = ["/repos/*/*/issues/*", "/repos/*/*/pulls/*"]
+decision = "hold"
+
+[[grant]]
+identity = "muse-pilot"
+route = "github"
+methods = ["DELETE"]
+path_patterns = ["/repos/*/*/git/refs/**"]
+decision = "hold"
+
+[[grant]]
+identity = "muse-pilot"
+route = "github"
+methods = ["POST"]
+path_patterns = ["/graphql"]
+decision = "hold"
+graphql_mutations = ["mergePullRequest", "closePullRequest"]
+"#
+        );
+
+        let opts = Opts {
+            tail,
+            port: Some(if port == u16::MAX { port - 1 } else { port + 1 }),
+            notifier: Some(Arc::clone(&notifier)),
+            buttons: true,
+            ..Opts::default()
+        };
+        let f = Ht::with("phase3_gh_cards", &mock.up, opts).await;
+        (mock, f, notifier, scratch)
+    }
+
+    async fn wait_for_notifications(
+        notifier: &MockNotifier,
+        expected: usize,
+    ) -> Vec<(String, String, String)> {
+        for _ in 0..100 {
+            let calls = notifier.calls();
+            if calls.len() >= expected {
+                return calls;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("timed out waiting for {expected} notifications");
+    }
+
+    fn audit_records(f: &Ht) -> Vec<serde_json::Value> {
+        let text = String::from_utf8_lossy(&f.audit.lock().unwrap()).into_owned();
+        text.lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn async_hold_github_merge_card_resolved_and_approve_forwards_after_audit() {
+        let proxy_tok = "ghp_proxy_readonly_95";
+        let caller_tok = "ghp_caller_secret_never_used_95";
+        let (mock, f, notifier, _dir) = setup_github_async(Some(proxy_tok), 30).await;
+
+        let mut req = f
+            .builder(
+                &f.key,
+                "PUT",
+                "/github/repos/enrich-org/enrich-repo/pulls/7/merge",
+            )
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"commit_title":"Merge PR #7"}"#))
+            .unwrap();
+        req.headers_mut().insert(
+            "authorization",
+            format!("Bearer {caller_tok}").parse().unwrap(),
+        );
+
+        let (p, b) = f.send(req).await.unwrap();
+        assert_eq!(p.status.as_u16(), 202);
+        let accepted: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        let id = accepted["request_id"].as_str().unwrap().to_string();
+        let poll_token = accepted["poll_token"].as_str().unwrap().to_string();
+
+        let calls = wait_for_notifications(&notifier, 1).await;
+        assert_eq!(calls[0].0, id);
+        let card_text = &calls[0].1;
+        assert!(
+            card_text.contains("enrich-org/enrich-repo"),
+            "card: {card_text}"
+        );
+        assert!(card_text.contains("#7 — Ship Phase 2"), "card: {card_text}");
+        assert!(card_text.contains("@pahud"), "card: {card_text}");
+        assert!(card_text.contains("CI: success"), "card: {card_text}");
+        assert!(card_text.contains("3 files (+42/-10)"), "card: {card_text}");
+        assert!(
+            card_text.contains("Implement informed approval cards for held GitHub actions."),
+            "card: {card_text}"
+        );
+        assert!(
+            card_text.contains("Enrichment: resolved"),
+            "card: {card_text}"
+        );
+
+        let view = f.app.hold.view(&id).expect("pending view");
+        let vc = view.content.expect("view content");
+        assert_eq!(
+            vc.github_card
+                .as_ref()
+                .map(|c| c.enrichment_status.as_str()),
+            Some("resolved")
+        );
+
+        let recorded_before_approve = mock.recorded();
+        let gets: Vec<&Recorded> = recorded_before_approve
+            .iter()
+            .filter(|r| r.method == "GET")
+            .collect();
+        assert_eq!(gets.len(), 3);
+        for g in gets {
+            let auth = g
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+                .and_then(|(_, v)| std::str::from_utf8(v).ok());
+            assert_eq!(auth, Some("Bearer ghp_proxy_readonly_95"));
+        }
+        assert!(!recorded_before_approve.iter().any(|r| r.method == "PUT"));
+
+        assert_eq!(
+            f.app.hold.approve(&id, "alice").await,
+            ApproveResult::Success
+        );
+
+        until("completed audit record", || {
+            audit_records(&f)
+                .iter()
+                .any(|r| r["request_id"] == id && r["transition"] == "completed")
+        })
+        .await;
+
+        let recorded_after = mock.recorded();
+        assert!(recorded_after.iter().any(|r| {
+            r.method == "PUT" && r.uri == "/repos/enrich-org/enrich-repo/pulls/7/merge"
+        }));
+
+        let transitions: Vec<String> = audit_records(&f)
+            .into_iter()
+            .filter(|r| r["request_id"] == id)
+            .filter_map(|r| r["transition"].as_str().map(str::to_string))
+            .collect();
+        let idx_held = transitions.iter().position(|t| t == "held").unwrap();
+        let idx_approved = transitions.iter().position(|t| t == "approved").unwrap();
+        let idx_started = transitions
+            .iter()
+            .position(|t| t == "forward_started")
+            .unwrap();
+        let idx_completed = transitions.iter().position(|t| t == "completed").unwrap();
+        assert!(
+            idx_held < idx_approved && idx_approved < idx_started && idx_started < idx_completed
+        );
+
+        let poll_req = f
+            .builder(&f.key, "GET", &format!("/poll/{poll_token}"))
+            .body(Body::empty())
+            .unwrap();
+        let (pp, pb) = f.send(poll_req).await.unwrap();
+        assert_eq!(pp.status.as_u16(), 200);
+        let poll_json: serde_json::Value = serde_json::from_slice(&pb).unwrap();
+        assert_eq!(poll_json["status"], "approved_and_sent");
+
+        let audit_text = String::from_utf8_lossy(&f.audit.lock().unwrap()).into_owned();
+        assert!(!audit_text.contains(caller_tok));
+        assert!(!audit_text.contains(proxy_tok));
+    }
+
+    #[tokio::test]
+    async fn github_merge_card_no_credential_and_deny_rejects_without_forwarding() {
+        let caller_tok = "ghp_caller_secret_no_cred";
+        let (mock, f, notifier, _dir) = setup_github_async(None, 30).await;
+
+        let mut req = f
+            .builder(
+                &f.key,
+                "PUT",
+                "/github/repos/enrich-org/enrich-repo/pulls/7/merge",
+            )
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"commit_title":"Merge PR #7"}"#))
+            .unwrap();
+        req.headers_mut().insert(
+            "authorization",
+            format!("Bearer {caller_tok}").parse().unwrap(),
+        );
+
+        let (p, b) = f.send(req).await.unwrap();
+        assert_eq!(p.status.as_u16(), 202);
+        let accepted: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        let id = accepted["request_id"].as_str().unwrap().to_string();
+        let poll_token = accepted["poll_token"].as_str().unwrap().to_string();
+
+        let calls = wait_for_notifications(&notifier, 1).await;
+        let card_text = &calls[0].1;
+        assert!(card_text.contains("enrich-org/enrich-repo"));
+        assert!(card_text.contains("#7 — unresolved (no_credential)"));
+        assert!(card_text.contains("Author: unresolved (no_credential)"));
+        assert!(card_text.contains("CI: unresolved (no_credential)"));
+        assert!(card_text.contains("Summary: unavailable (no_credential)"));
+        assert!(card_text.contains("Enrichment: no_credential"));
+
+        assert!(mock.recorded().is_empty());
+
+        assert_eq!(f.app.hold.deny(&id, "alice"), DenyResult::Denied);
+        until("denied audit record", || {
+            audit_records(&f)
+                .iter()
+                .any(|r| r["request_id"] == id && r["transition"] == "denied")
+        })
+        .await;
+        assert!(mock.recorded().is_empty());
+
+        let poll_req = f
+            .builder(&f.key, "GET", &format!("/poll/{poll_token}"))
+            .body(Body::empty())
+            .unwrap();
+        let (pp, pb) = f.send(poll_req).await.unwrap();
+        assert_eq!(pp.status.as_u16(), 200);
+        let poll_json: serde_json::Value = serde_json::from_slice(&pb).unwrap();
+        assert_eq!(poll_json["status"], "denied");
+    }
+
+    #[tokio::test]
+    async fn github_merge_card_lookup_failed_partial_and_unanswered_hold_expires() {
+        let proxy_tok = "ghp_proxy_readonly_95_exp";
+        let caller_tok = "ghp_caller_secret_exp";
+        let (mock, f, notifier, _dir) = setup_github_async(Some(proxy_tok), 5).await;
+
+        let mut req_partial = f
+            .builder(
+                &f.key,
+                "PUT",
+                "/github/repos/enrich-partial/enrich-repo/pulls/7/merge",
+            )
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{}"#))
+            .unwrap();
+        req_partial.headers_mut().insert(
+            "authorization",
+            format!("Bearer {caller_tok}").parse().unwrap(),
+        );
+        let (p1, b1) = f.send(req_partial).await.unwrap();
+        assert_eq!(p1.status.as_u16(), 202);
+        let a1: serde_json::Value = serde_json::from_slice(&b1).unwrap();
+        let poll_partial = a1["poll_token"].as_str().unwrap().to_string();
+
+        let mut req_fail = f
+            .builder(
+                &f.key,
+                "PUT",
+                "/github/repos/missing-org/missing-repo/pulls/999/merge",
+            )
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{}"#))
+            .unwrap();
+        req_fail.headers_mut().insert(
+            "authorization",
+            format!("Bearer {caller_tok}").parse().unwrap(),
+        );
+        let (p2, _) = f.send(req_fail).await.unwrap();
+        assert_eq!(p2.status.as_u16(), 202);
+
+        let calls = wait_for_notifications(&notifier, 2).await;
+        let partial_text = calls
+            .iter()
+            .map(|c| c.1.as_str())
+            .find(|t| t.contains("enrich-partial/enrich-repo"))
+            .expect("partial notification");
+        assert!(
+            partial_text.contains("Partial PR"),
+            "partial: {partial_text}"
+        );
+        assert!(
+            partial_text.contains("CI: none (partial)"),
+            "partial: {partial_text}"
+        );
+        assert!(
+            partial_text.contains("Enrichment: partial"),
+            "partial: {partial_text}"
+        );
+
+        let failed_text = calls
+            .iter()
+            .map(|c| c.1.as_str())
+            .find(|t| t.contains("missing-org/missing-repo"))
+            .expect("lookup_failed notification");
+        assert!(
+            failed_text.contains("unresolved (lookup_failed)"),
+            "failed: {failed_text}"
+        );
+        assert!(
+            failed_text.contains("Enrichment: lookup_failed"),
+            "failed: {failed_text}"
+        );
+
+        for g in mock.recorded().iter().filter(|r| r.method == "GET") {
+            let auth = g
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+                .and_then(|(_, v)| std::str::from_utf8(v).ok());
+            assert_eq!(auth, Some("Bearer ghp_proxy_readonly_95_exp"));
+        }
+
+        let mut expired_ok = false;
+        for _ in 0..400 {
+            if audit_records(&f)
+                .iter()
+                .filter(|r| r["transition"] == "expired")
+                .count()
+                >= 2
+            {
+                expired_ok = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(expired_ok, "timed out waiting for expired audit records");
+
+        assert!(!mock.recorded().iter().any(|r| r.method == "PUT"));
+
+        let poll_req = f
+            .builder(&f.key, "GET", &format!("/poll/{poll_partial}"))
+            .body(Body::empty())
+            .unwrap();
+        let (pp, pb) = f.send(poll_req).await.unwrap();
+        assert_eq!(pp.status.as_u16(), 200);
+        let poll_json: serde_json::Value = serde_json::from_slice(&pb).unwrap();
+        assert_eq!(poll_json["status"], "expired");
+    }
+
+    #[tokio::test]
+    async fn non_merge_github_actions_render_identifying_fields_and_discord_route_unchanged() {
+        let (_mock, f, notifier, _dir) = setup_github_async(None, 30).await;
+
+        let r_ref = f
+            .builder(
+                &f.key,
+                "DELETE",
+                "/github/repos/enrich-org/enrich-repo/git/refs/heads/release-1",
+            )
+            .header("content-type", "application/json")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(f.send(r_ref).await.unwrap().0.status.as_u16(), 202);
+
+        let r_issue = f
+            .builder(
+                &f.key,
+                "PATCH",
+                "/github/repos/enrich-org/enrich-repo/issues/99",
+            )
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"state":"closed"}"#))
+            .unwrap();
+        assert_eq!(f.send(r_issue).await.unwrap().0.status.as_u16(), 202);
+
+        let r_gql = f
+            .builder(&f.key, "POST", "/github/graphql")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"operationName":"CloseIt","query":"mutation CloseIt { closePullRequest(input:{pullRequestId:\"PR_9\"}) { clientMutationId } }"}"#,
+            ))
+            .unwrap();
+        assert_eq!(f.send(r_gql).await.unwrap().0.status.as_u16(), 202);
+
+        let r_discord = f
+            .builder(&f.key, "POST", "/discord/hold/1")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"content":"hello discord"}"#))
+            .unwrap();
+        let h_discord = f.spawn(r_discord);
+
+        let calls = wait_for_notifications(&notifier, 4).await;
+        assert!(calls[0].1.contains("delete git ref"));
+        assert!(calls[0].1.contains("heads/release-1"));
+        assert!(calls[1].1.contains("update issue"));
+        assert!(calls[1].1.contains("#99"));
+        assert!(calls[1].1.contains("state=closed"));
+        assert!(calls[2].1.contains("closePullRequest"));
+        assert!(calls[2].1.contains("CloseIt"));
+        assert_eq!(calls[3].1, crate::notify::TEXT);
+
+        h_discord.abort();
     }
 }

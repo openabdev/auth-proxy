@@ -36,6 +36,7 @@ use crate::hold;
 use crate::notify::Notifier;
 use crate::policy_store::PolicyStore;
 
+mod github_enrich;
 mod hold_path;
 #[cfg(test)]
 mod hold_tests;
@@ -996,80 +997,25 @@ pub async fn handle(app: Arc<PtApp>, req: Request<Body>) -> Result<Response<Body
     Ok(response)
 }
 
-/// Maximum number of concurrent background dry-run enrichment lookups.
-const MAX_CONCURRENT_ENRICHMENTS: usize = 4;
+pub(crate) use github_enrich::{MAX_CONCURRENT_ENRICHMENTS, MAX_ENRICHMENT_BODY_BYTES};
 
-/// Maximum upstream response body size read for any single enrichment call (1 MiB).
-const MAX_ENRICHMENT_BODY_BYTES: usize = 1024 * 1024;
-
-/// Removes an in-flight enrichment key on drop (normal completion, timeout, cancellation, or panic).
-struct InflightGuard {
-    inflight: Arc<std::sync::Mutex<std::collections::HashSet<(String, String)>>>,
-    key: (String, String),
-}
-
-impl Drop for InflightGuard {
-    fn drop(&mut self) {
-        if let Ok(mut set) = self.inflight.lock() {
-            set.remove(&self.key);
-        }
-    }
-}
-
-/// Read an upstream enrichment response body up to `max_bytes`. Returns `None` if reading
-/// fails or the body exceeds `max_bytes`.
-async fn read_bounded_body(mut resp: reqwest::Response, max_bytes: usize) -> Option<Vec<u8>> {
-    if resp
-        .content_length()
-        .is_some_and(|len| len > max_bytes as u64)
-    {
-        return None;
-    }
-    let mut buf = Vec::new();
-    while let Some(chunk) = resp.chunk().await.ok()? {
-        if buf.len().saturating_add(chunk.len()) > max_bytes {
-            return None;
-        }
-        buf.extend_from_slice(&chunk);
-    }
-    Some(buf)
-}
-
-/// Build a GitHub enrichment request with standard headers and the proxy-owned credential.
-fn enrichment_request(
-    client: &reqwest::Client,
-    method: reqwest::Method,
-    url: &str,
-    enrichment_auth: &http::HeaderValue,
-) -> reqwest::RequestBuilder {
-    client
-        .request(method, url)
-        .header(header::ACCEPT, "application/vnd.github+json")
-        .header(header::USER_AGENT, "openab-sentinel")
-        .header(header::AUTHORIZATION, enrichment_auth.clone())
-}
-
-/// Emit a dry-run `would_hold` audit event without blocking, delay-failing, or mutating the
-/// forwarded request.
+/// Emit a `would_hold` audit record for a dry-run route without blocking the request.
 ///
-/// ## Enrichment credential scope (F4 Option A)
-/// Caller `Authorization` headers are NEVER used or forwarded for PR enrichment. When a
-/// proxy-owned read-only credential is configured on the route (`enrichment_token_file`), a
-/// background task performs a read-only lookup against the exact configured route upstream
-/// (`forward::upstream_url`) within a 2s timeout. When no proxy credential is configured, merge
-/// events with a PR identifier degrade explicitly to `enrichment_status = "no_credential"`.
+/// Uses the shared `github_enrich` path (which NEVER reads or forwards caller `Authorization`
+/// headers, only the route's proxy-owned `enrichment_token_file`).
 fn emit_dry_run_would_hold(
     app: &Arc<PtApp>,
     route: &ap_core::config::Route,
     identity: &str,
     method: &str,
-    rel: &str,
+    path: &str,
     body: Option<&[u8]>,
 ) {
-    let classified = ap_core::github::classify_request(method, rel, body);
-    let is_merge = classified.action_class == "github.pull_request.merge";
-    let has_pr_id = classified.pull_request_id.is_some()
-        || (classified.org_repo.is_some() && classified.pr_number.is_some());
+    let base = ap_core::github::classify_card_base(method, path, body);
+    let is_merge = base.action_class == "github.pull_request.merge";
+    let has_pr_id =
+        base.pull_request_id.is_some() || (base.org_repo.is_some() && base.pr_number.is_some());
+
     let mut rec = ap_core::audit::WouldHoldRec {
         event: "would_hold",
         dry_run: true,
@@ -1077,10 +1023,10 @@ fn emit_dry_run_would_hold(
         identity: identity.to_string(),
         route: Some(route.name.clone()),
         method: method.to_string(),
-        path: rel.to_string(),
-        action_class: classified.action_class.clone(),
-        org_repo: classified.org_repo.clone(),
-        pr_number: classified.pr_number,
+        path: path.to_string(),
+        action_class: base.action_class,
+        org_repo: base.org_repo,
+        pr_number: base.pr_number,
         pr_title: None,
         pr_author: None,
         ci_state: None,
@@ -1093,119 +1039,19 @@ fn emit_dry_run_would_hold(
         }),
     };
 
-    if !is_merge || !has_pr_id {
+    if !is_merge || !has_pr_id || !app.enrichment_tokens.contains_key(&route.name) {
         app.audit.write_would_hold(&rec);
         return;
     }
 
-    let Some(enrichment_auth) = app.enrichment_tokens.get(&route.name).cloned() else {
+    let dedup_key = if let Some(pr_id) = classified.pull_request_id.as_deref() {
+        (route.name.clone(), format!("gql:{pr_id}"))
+    } else if let (Some(org_repo), Some(pr_num)) = (classified.org_repo.as_deref(), classified.pr_number) {
+        (route.name.clone(), format!("rest:{org_repo}#{pr_num}"))
+    } else {
         app.audit.write_would_hold(&rec);
         return;
     };
-
-    // Case 1: GraphQL mergePullRequest with a `pullRequestId` node ID -> `node(id:)` lookup.
-    if let Some(pr_id) = classified.pull_request_id {
-        rec.enrichment_status = Some("lookup_failed".to_string());
-        let dedup_key = (route.name.clone(), format!("gql:{pr_id}"));
-        let Ok(permit) = app.enrichment_slots.clone().try_acquire_owned() else {
-            app.audit.write_would_hold(&rec);
-            return;
-        };
-        let inserted = app
-            .enrichment_inflight
-            .lock()
-            .map(|mut set| set.insert(dedup_key.clone()))
-            .unwrap_or(false);
-        if !inserted {
-            drop(permit);
-            app.audit.write_would_hold(&rec);
-            return;
-        }
-        let guard = InflightGuard {
-            inflight: Arc::clone(&app.enrichment_inflight),
-            key: dedup_key,
-        };
-        let app_bg = Arc::clone(app);
-        let gql_url = forward::upstream_url(route, "/graphql");
-        tokio::spawn(async move {
-            let _permit = permit;
-            let _guard = guard;
-            let _ = tokio::time::timeout(Duration::from_secs(2), async {
-                let query = serde_json::json!({
-                    "query": "query($id: ID!) { node(id: $id) { ... on PullRequest { number title author { login } repository { nameWithOwner } commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } } } }",
-                    "variables": { "id": pr_id }
-                });
-                let req = enrichment_request(
-                    &app_bg.client,
-                    reqwest::Method::POST,
-                    &gql_url,
-                    &enrichment_auth,
-                )
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(query.to_string());
-                if let Ok(resp) = req.send().await {
-                    if resp.status().is_success() {
-                        if let Some(bytes) = read_bounded_body(resp, MAX_ENRICHMENT_BODY_BYTES).await {
-                            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-                                if let Some(node) = val.get("data").and_then(|d| d.get("node")) {
-                                    rec.org_repo = node
-                                        .get("repository")
-                                        .and_then(|r| r.get("nameWithOwner"))
-                                        .and_then(|v| v.as_str())
-                                        .map(str::to_string);
-                                    rec.pr_number = node.get("number").and_then(|v| v.as_u64());
-                                    rec.pr_title = node
-                                        .get("title")
-                                        .and_then(|v| v.as_str())
-                                        .map(str::to_string);
-                                    rec.pr_author = node
-                                        .get("author")
-                                        .and_then(|a| a.get("login"))
-                                        .and_then(|v| v.as_str())
-                                        .map(str::to_string);
-                                    let rollup_state = node
-                                        .get("commits")
-                                        .and_then(|c| c.get("nodes"))
-                                        .and_then(|n| n.get(0))
-                                        .and_then(|n| n.get("commit"))
-                                        .and_then(|c| c.get("statusCheckRollup"))
-                                        .and_then(|s| s.get("state"))
-                                        .and_then(|v| v.as_str());
-                                    rec.ci_state = Some(
-                                        ap_core::github::CiState::from_graphql_rollup(rollup_state),
-                                    );
-                                    if rec.org_repo.is_some() || rec.pr_title.is_some() {
-                                        rec.enrichment_status = Some(
-                                            if matches!(
-                                                rec.ci_state,
-                                                Some(ap_core::github::CiState::None) | None
-                                            ) {
-                                                "partial".to_string()
-                                            } else {
-                                                "resolved".to_string()
-                                            },
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            })
-            .await;
-            app_bg.audit.write_would_hold(&rec);
-        });
-        return;
-    }
-
-    // Case 2: REST PR with `org_repo` and `pr_number`.
-    let (Some(org_repo), Some(pr_number)) = (classified.org_repo, classified.pr_number) else {
-        app.audit.write_would_hold(&rec);
-        return;
-    };
-
-    rec.enrichment_status = Some("lookup_failed".to_string());
-    let dedup_key = (route.name.clone(), format!("rest:{org_repo}#{pr_number}"));
     let Ok(permit) = app.enrichment_slots.clone().try_acquire_owned() else {
         app.audit.write_would_hold(&rec);
         return;
@@ -1220,194 +1066,32 @@ fn emit_dry_run_would_hold(
         app.audit.write_would_hold(&rec);
         return;
     }
-    let guard = InflightGuard {
-        inflight: Arc::clone(&app.enrichment_inflight),
-        key: dedup_key,
-    };
+    let guard = github_enrich::InflightGuard::new(
+        Arc::clone(&app.enrichment_inflight),
+        dedup_key,
+    );
     let app_bg = Arc::clone(app);
-    let pr_url = forward::upstream_url(route, &format!("/repos/{org_repo}/pulls/{pr_number}"));
     let route_clone = route.clone();
-
+    let method_owned = method.to_string();
+    let path_owned = path.to_string();
+    let body_owned = body.map(|b| b.to_vec());
     tokio::spawn(async move {
         let _permit = permit;
         let _guard = guard;
-        let _ = tokio::time::timeout(Duration::from_secs(2), async {
-            let req = enrichment_request(
-                &app_bg.client,
-                reqwest::Method::GET,
-                &pr_url,
-                &enrichment_auth,
-            );
-            if let Ok(resp) = req.send().await {
-                if resp.status().is_success() {
-                    if let Some(pr_bytes) = read_bounded_body(resp, MAX_ENRICHMENT_BODY_BYTES).await
-                    {
-                        if let Ok(pr_json) = serde_json::from_slice::<serde_json::Value>(&pr_bytes)
-                        {
-                            rec.pr_title = pr_json
-                                .get("title")
-                                .and_then(|v| v.as_str())
-                                .map(str::to_string);
-                            rec.pr_author = pr_json
-                                .get("user")
-                                .and_then(|u| u.get("login"))
-                                .and_then(|v| v.as_str())
-                                .map(str::to_string);
-                            if let Some(sha) = pr_json
-                                .get("head")
-                                .and_then(|h| h.get("sha"))
-                                .and_then(|v| v.as_str())
-                            {
-                                let status_url = forward::upstream_url(
-                                    &route_clone,
-                                    &format!("/repos/{org_repo}/commits/{sha}/status"),
-                                );
-                                let sreq = enrichment_request(
-                                    &app_bg.client,
-                                    reqwest::Method::GET,
-                                    &status_url,
-                                    &enrichment_auth,
-                                );
-                                let status_json = match sreq.send().await {
-                                    Ok(sresp) if sresp.status().is_success() => {
-                                        read_bounded_body(sresp, MAX_ENRICHMENT_BODY_BYTES)
-                                            .await
-                                            .and_then(|b| serde_json::from_slice(&b).ok())
-                                    }
-                                    _ => None,
-                                };
-
-                                let mut next_url = Some(forward::upstream_url(
-                                    &route_clone,
-                                    &format!(
-                                        "/repos/{org_repo}/commits/{sha}/check-runs?per_page=100"
-                                    ),
-                                ));
-                                let mut all_runs: Vec<serde_json::Value> = Vec::new();
-                                let mut cr_ok = true;
-                                let mut truncated = false;
-                                let mut expected_total: Option<usize> = None;
-                                const MAX_CHECK_RUN_PAGES: usize = 10;
-
-                                for page_idx in 0..MAX_CHECK_RUN_PAGES {
-                                    let Some(url) = next_url.take() else {
-                                        break;
-                                    };
-                                    let creq = enrichment_request(
-                                        &app_bg.client,
-                                        reqwest::Method::GET,
-                                        &url,
-                                        &enrichment_auth,
-                                    );
-                                    let Ok(cresp) = creq.send().await else {
-                                        cr_ok = false;
-                                        truncated = true;
-                                        break;
-                                    };
-                                    if !cresp.status().is_success() {
-                                        cr_ok = false;
-                                        truncated = true;
-                                        break;
-                                    }
-                                    let link_next = cresp
-                                        .headers()
-                                        .get(header::LINK)
-                                        .and_then(|v| v.to_str().ok())
-                                        .and_then(ap_core::github::CiState::parse_next_link);
-                                    let Some(cbytes) =
-                                        read_bounded_body(cresp, MAX_ENRICHMENT_BODY_BYTES).await
-                                    else {
-                                        cr_ok = false;
-                                        truncated = true;
-                                        break;
-                                    };
-                                    let Ok(cjson) =
-                                        serde_json::from_slice::<serde_json::Value>(&cbytes)
-                                    else {
-                                        cr_ok = false;
-                                        truncated = true;
-                                        break;
-                                    };
-                                    if let Some(tc) =
-                                        cjson.get("total_count").and_then(|v| v.as_u64())
-                                    {
-                                        expected_total = Some(tc as usize);
-                                    }
-                                    if let Some(runs) =
-                                        cjson.get("check_runs").and_then(|r| r.as_array())
-                                    {
-                                        all_runs.extend(runs.iter().cloned());
-                                    } else {
-                                        cr_ok = false;
-                                        truncated = true;
-                                        break;
-                                    }
-                                    if let Some(raw_next) = link_next {
-                                        if page_idx + 1 >= MAX_CHECK_RUN_PAGES {
-                                            truncated = true;
-                                            break;
-                                        }
-                                        if let Some(resolved) =
-                                            resolve_next_check_runs_url(&route_clone, &raw_next)
-                                        {
-                                            next_url = Some(resolved);
-                                        } else {
-                                            truncated = true;
-                                            break;
-                                        }
-                                    }
-                                }
-                                if expected_total.is_some_and(|tc| tc > all_runs.len()) {
-                                    truncated = true;
-                                }
-
-                                rec.ci_state =
-                                    Some(ap_core::github::CiState::from_rest_checks_paginated(
-                                        status_json.as_ref(),
-                                        if cr_ok { Some(&all_runs) } else { None },
-                                        truncated,
-                                    ));
-                            }
-                            if rec.pr_title.is_some() || rec.pr_author.is_some() {
-                                rec.enrichment_status = Some(
-                                    if matches!(
-                                        rec.ci_state,
-                                        Some(ap_core::github::CiState::None) | None
-                                    ) {
-                                        "partial".to_string()
-                                    } else {
-                                        "resolved".to_string()
-                                    },
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        })
+        let card = github_enrich::enrich_card(
+            &app_bg,
+            &route_clone,
+            &method_owned,
+            &path_owned,
+            body_owned.as_deref(),
+        )
         .await;
+        rec.org_repo = card.org_repo;
+        rec.pr_number = card.pr_number;
+        rec.pr_title = card.pr_title;
+        rec.pr_author = card.pr_author;
+        rec.ci_state = card.ci_state;
+        rec.enrichment_status = Some(card.enrichment_status);
         app_bg.audit.write_would_hold(&rec);
     });
-}
-
-/// Resolve a pagination `Link: rel="next"` URL only if it is relative or matches the configured
-/// route upstream's exact origin (scheme, case-insensitive host, and effective port via
-/// `port_or_known_default`), preventing `Authorization` leakage to foreign hosts or ports.
-fn resolve_next_check_runs_url(route: &ap_core::config::Route, raw_next: &str) -> Option<String> {
-    if raw_next.starts_with('/') {
-        return Some(forward::upstream_url(route, raw_next));
-    }
-    let base_url = reqwest::Url::parse(&forward::upstream_url(route, "")).ok()?;
-    let next_url = reqwest::Url::parse(raw_next).ok()?;
-    if next_url.scheme().eq_ignore_ascii_case(base_url.scheme())
-        && next_url
-            .host_str()
-            .zip(base_url.host_str())
-            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
-        && next_url.port_or_known_default() == base_url.port_or_known_default()
-    {
-        Some(next_url.to_string())
-    } else {
-        None
-    }
 }

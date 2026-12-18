@@ -493,6 +493,13 @@ fn payload(c: &ViewContent, labels: &Labels) -> String {
         escape(&c.route)
     ));
     b.push_str(&format!("<p class=\"path\">{}</p>\n", escape(&c.path)));
+    if let Some(card) = &c.github_card {
+        b.push_str("<p class=\"label\">GitHub approval card</p>\n");
+        b.push_str(&format!(
+            "<pre class=\"body\">{}</pre>\n",
+            escape(&card.format_notification_text())
+        ));
+    }
     if let Some(id) = channel_id(&c.path) {
         let shown = match labels.get(id) {
             Some(l) => format!("{} (id {})", escape(l), escape(id)),
@@ -698,6 +705,9 @@ pub fn entry_json(v: &View, csrf: Option<&str>) -> Value {
         map.insert("digest".into(), json!(c.digest));
         map.insert("headers".into(), json!(headers));
         map.insert("connection".into(), json!("unknown"));
+        if let Some(card) = &c.github_card {
+            map.insert("github_card".into(), json!(card));
+        }
     }
     if let Some(t) = csrf {
         map.insert("csrf".into(), json!(t));
@@ -739,6 +749,7 @@ mod tests {
                 ],
                 held_secs: 12,
                 remaining_secs: 288,
+                github_card: None,
             }),
         }
     }

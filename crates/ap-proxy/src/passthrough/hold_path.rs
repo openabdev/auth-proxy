@@ -111,20 +111,55 @@ const NOTIFY_CAP: Duration = Duration::from_secs(15);
 /// Option C links to the entry's page. Buttons mode links to the no-login one-time view and adds
 /// the approve and deny buttons, whose callback data carries the entry id and the hold's nonce.
 /// Nothing here waits for the result.
-fn announce(app: &Arc<PtApp>, ctx: &Ctx, host: &str, held: &crate::hold::Held) {
+fn is_github_route(route: &Route) -> bool {
+    route.name == "github"
+        || route.host.eq_ignore_ascii_case("api.github.com")
+        || route.enrichment_token_file.is_some()
+}
+
+fn announce(
+    app: &Arc<PtApp>,
+    ctx: &Ctx,
+    route: &Route,
+    held: &crate::hold::Held,
+    req: &HeldRequest,
+) {
+    let github_route = is_github_route(route);
+    if github_route {
+        let base_card =
+            ap_core::github::classify_card_base(&req.method, &req.path, Some(&req.body));
+        app.hold.set_github_card(&held.id, base_card);
+    }
     let (Some(notifier), Some(base)) = (app.notifier.clone(), app.approval_base.clone()) else {
         return;
     };
     let view_base = app.view_base.clone();
     let app = Arc::clone(app);
-    let (ctx, host, id, digest) = (
+    let (ctx, route_clone, host, id, digest) = (
         ctx.clone(),
-        host.to_string(),
+        route.clone(),
+        req.upstream.host.clone(),
         held.id.clone(),
         held.digest.clone(),
     );
+    let (req_method, req_path, req_body) = (req.method.clone(), req.path.clone(), req.body.clone());
     let (nonce, token) = (held.nonce.clone(), held.view_token.clone());
     tokio::spawn(async move {
+        let text = if github_route {
+            let card = super::github_enrich::enrich_card(
+                &app,
+                &route_clone,
+                &req_method,
+                &req_path,
+                Some(&req_body),
+            )
+            .await;
+            let formatted = card.format_notification_text();
+            app.hold.set_github_card(&id, card);
+            formatted
+        } else {
+            crate::notify::TEXT.to_string()
+        };
         let (url, buttons) = match &view_base {
             Some(view) => (
                 format!("{view}/view/{token}"),
@@ -142,7 +177,7 @@ fn announce(app: &Arc<PtApp>, ctx: &Ctx, host: &str, held: &crate::hold::Held) {
         };
         let sent = tokio::time::timeout(
             NOTIFY_CAP,
-            notifier.notify(&id, crate::notify::TEXT, summary, &url, buttons.as_ref()),
+            notifier.notify(&id, &text, summary, &url, buttons.as_ref()),
         )
         .await;
         if !matches!(sent, Ok(Ok(()))) {
@@ -557,6 +592,7 @@ pub(super) async fn run(r: Request<'_>) -> Result<Response<Body>, ConnAbort> {
             app,
             trail,
             ctx,
+            route,
             req,
             headers,
             bytes,
@@ -596,7 +632,7 @@ pub(super) async fn run(r: Request<'_>) -> Result<Response<Body>, ConnAbort> {
     // anything. The entry's state does not depend on the outcome, so a failure only leaves a
     // `notify_failed` line.
     if held.superseded.is_none() || app.view_base.is_some() {
-        announce(&app, &ctx, &req.upstream.host, &held);
+        announce(&app, &ctx, route, &held, &req);
     }
     let mut guard = Guard {
         app: Arc::clone(&app),

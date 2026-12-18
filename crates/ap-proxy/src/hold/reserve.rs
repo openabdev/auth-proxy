@@ -282,6 +282,7 @@ impl Table {
                 tx: Some(tx),
                 nonce: nonce.clone(),
                 view_token: view_token.clone(),
+                github_card: None,
             },
         );
         Ok(Held {

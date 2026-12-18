@@ -273,6 +273,17 @@ pub enum CiState {
 }
 
 impl CiState {
+    /// Stable lowercase string representation of `CiState`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::Failure => "failure",
+            Self::Pending => "pending",
+            Self::Error => "error",
+            Self::None => "none",
+        }
+    }
+
     /// Derive normalized `CiState` from GraphQL `statusCheckRollup.state`.
     pub fn from_graphql_rollup(state: Option<&str>) -> Self {
         match state {
@@ -404,6 +415,377 @@ impl CiState {
             Self::Success
         } else {
             Self::None
+        }
+    }
+}
+
+/// Informed approval card for a held GitHub action.
+///
+/// Never carries caller credentials, proxy credentials, or query strings. Any field that could not
+/// be resolved is represented as `None` paired with an explicit `enrichment_status` (`"resolved"`,
+/// `"partial"`, `"no_credential"`, `"no_id"`, `"lookup_failed"`, `"not_applicable"`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct GitHubCard {
+    pub action_class: String,
+    pub method: String,
+    pub path: String,
+    pub org_repo: Option<String>,
+    pub pr_number: Option<u64>,
+    pub issue_number: Option<u64>,
+    pub pull_request_id: Option<String>,
+    pub pr_title: Option<String>,
+    pub pr_author: Option<String>,
+    pub ci_state: Option<CiState>,
+    pub diff_stat: Option<String>,
+    pub body_excerpt: Option<String>,
+    pub ref_name: Option<String>,
+    pub graphql_mutation: Option<String>,
+    pub graphql_operation: Option<String>,
+    pub target_summary: Option<String>,
+    pub enrichment_status: String,
+}
+
+/// Format a concise PR diff stat string (e.g. `"3 files (+42/-10)"`).
+pub fn format_diff_stat(
+    changed_files: Option<u64>,
+    additions: Option<u64>,
+    deletions: Option<u64>,
+) -> Option<String> {
+    match (changed_files, additions, deletions) {
+        (Some(f), Some(a), Some(d)) => {
+            let unit = if f == 1 { "file" } else { "files" };
+            Some(format!("{f} {unit} (+{a}/-{d})"))
+        }
+        (None, Some(a), Some(d)) => Some(format!("(+{a}/-{d})")),
+        (Some(f), _, _) => {
+            let unit = if f == 1 { "file" } else { "files" };
+            Some(format!("{f} {unit}"))
+        }
+        _ => None,
+    }
+}
+
+/// Normalize whitespace and truncate a PR/issue body to a bounded single-line excerpt.
+pub fn format_body_excerpt(body: Option<&str>) -> Option<String> {
+    let raw = body?;
+    let normalized: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.is_empty() {
+        return None;
+    }
+    const MAX_CHARS: usize = 200;
+    let mut chars = normalized.chars();
+    let head: String = chars.by_ref().take(MAX_CHARS).collect();
+    if chars.next().is_some() {
+        Some(format!("{head}..."))
+    } else {
+        Some(head)
+    }
+}
+
+fn extract_graphql_details(body: Option<&[u8]>) -> (Option<String>, Option<String>) {
+    let Some(bytes) = body else {
+        return (None, None);
+    };
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return (None, None);
+    };
+    let op_name = val
+        .get("operationName")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let Some(query_str) = val.get("query").and_then(|q| q.as_str()) else {
+        return (None, op_name);
+    };
+    let Ok(doc) = parse_query::<&str>(query_str) else {
+        return (None, op_name);
+    };
+    let mut ops = Vec::new();
+    let mut fragments = HashMap::new();
+    for def in &doc.definitions {
+        match def {
+            Definition::Operation(op) => ops.push(op),
+            Definition::Fragment(frag) => {
+                fragments.insert(frag.name, frag);
+            }
+        }
+    }
+    let selected = if ops.len() == 1 {
+        Some(ops[0])
+    } else if let Some(ref req_name) = op_name {
+        ops.into_iter()
+            .find(|o| operation_name_of(o) == Some(req_name.as_str()))
+    } else {
+        None
+    };
+    let mutation_name = match selected {
+        Some(OperationDefinition::Mutation(m)) => {
+            let mut fields = Vec::new();
+            let mut visited = HashSet::new();
+            if expand_selection_set(&m.selection_set, &fragments, &mut visited, &mut fields).is_ok()
+            {
+                fields.first().map(|(name, _)| (*name).to_string())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    (mutation_name, op_name)
+}
+
+fn extract_target_summary(action_class: &str, body: Option<&[u8]>) -> Option<String> {
+    if action_class == "github.classification_error" {
+        return Some("unparseable request body".to_string());
+    }
+    let bytes = body?;
+    if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
+    let val = serde_json::from_slice::<serde_json::Value>(bytes).ok()?;
+    let obj = val.as_object()?;
+    let mut parts = Vec::new();
+    for key in [
+        "state",
+        "title",
+        "base",
+        "draft",
+        "tag_name",
+        "name",
+        "merge_method",
+    ] {
+        if let Some(v) = obj.get(key) {
+            let rendered = match v {
+                serde_json::Value::String(s) => format_body_excerpt(Some(s)).unwrap_or_default(),
+                serde_json::Value::Bool(b) => b.to_string(),
+                serde_json::Value::Number(n) => n.to_string(),
+                _ => continue,
+            };
+            if !rendered.is_empty() {
+                parts.push(format!("{key}={rendered}"));
+            }
+        }
+    }
+    if !parts.is_empty() {
+        return Some(parts.join(", "));
+    }
+    let mut keys: Vec<&str> = obj.keys().map(String::as_str).take(6).collect();
+    keys.sort_unstable();
+    if keys.is_empty() {
+        None
+    } else {
+        Some(format!("fields: {}", keys.join(", ")))
+    }
+}
+
+/// Build the initial [`GitHubCard`] from a held request before any remote enrichment lookup.
+pub fn classify_card_base(method: &str, path: &str, body: Option<&[u8]>) -> GitHubCard {
+    let action = classify_request(method, path, body);
+    let clean_path = path.split(['?', '#']).next().unwrap_or("");
+    let segs: Vec<&str> = clean_path.split('/').skip(1).collect();
+
+    let issue_number = if action.action_class == "github.issue.update" && segs.len() >= 5 {
+        parse_pr_number(segs[4])
+    } else {
+        None
+    };
+    let ref_name = if action.action_class == "github.git_ref.delete" && segs.len() >= 6 {
+        let joined = segs[5..].join("/");
+        if joined.is_empty() {
+            None
+        } else {
+            Some(joined)
+        }
+    } else {
+        None
+    };
+    let (graphql_mutation, graphql_operation) = if method == "POST" && clean_path == "/graphql" {
+        extract_graphql_details(body)
+    } else {
+        (None, None)
+    };
+    let target_summary = extract_target_summary(&action.action_class, body);
+
+    let has_merge_id = (action.org_repo.is_some() && action.pr_number.is_some())
+        || action.pull_request_id.is_some();
+    let enrichment_status = match action.action_class.as_str() {
+        "github.pull_request.merge" => {
+            if has_merge_id {
+                "no_credential"
+            } else {
+                "no_id"
+            }
+        }
+        "github.pull_request.update" | "github.issue.update" => {
+            if action.org_repo.is_some() && (action.pr_number.is_some() || issue_number.is_some()) {
+                "no_credential"
+            } else {
+                "no_id"
+            }
+        }
+        "github.graphql.mutation" if action.pull_request_id.is_some() => "no_credential",
+        _ => "not_applicable",
+    };
+
+    GitHubCard {
+        action_class: action.action_class,
+        method: method.to_string(),
+        path: clean_path.to_string(),
+        org_repo: action.org_repo,
+        pr_number: action.pr_number,
+        issue_number,
+        pull_request_id: action.pull_request_id,
+        pr_title: None,
+        pr_author: None,
+        ci_state: None,
+        diff_stat: None,
+        body_excerpt: None,
+        ref_name,
+        graphql_mutation,
+        graphql_operation,
+        target_summary,
+        enrichment_status: enrichment_status.to_string(),
+    }
+}
+
+impl GitHubCard {
+    /// Combined PR content summary (`diff_stat` and/or `body_excerpt`), if any was resolved.
+    pub fn content_summary(&self) -> Option<String> {
+        match (&self.diff_stat, &self.body_excerpt) {
+            (Some(d), Some(b)) => Some(format!("{d} | {b}")),
+            (Some(d), None) => Some(d.clone()),
+            (None, Some(b)) => Some(b.clone()),
+            (None, None) => None,
+        }
+    }
+
+    /// Format the approval card for phone/Telegram notification.
+    ///
+    /// Unresolved fields are explicitly marked with the enrichment status and are never silently
+    /// blank. Non-merge action classes render their equivalent identifying fields (never a bare
+    /// ID or number).
+    pub fn format_notification_text(&self) -> String {
+        let status = &self.enrichment_status;
+        let unresolved = format!("unresolved ({status})");
+        let unavailable = format!("unavailable ({status})");
+
+        match self.action_class.as_str() {
+            "github.pull_request.merge" => {
+                let repo = self.org_repo.as_deref().unwrap_or(&unresolved);
+                let pr_num = self
+                    .pr_number
+                    .map(|n| format!("#{n}"))
+                    .or_else(|| self.pull_request_id.as_ref().map(|id| format!("id:{id}")))
+                    .unwrap_or_else(|| unresolved.clone());
+                let title = self.pr_title.as_deref().unwrap_or(&unresolved);
+                let author = self
+                    .pr_author
+                    .as_deref()
+                    .map(|a| format!("@{a}"))
+                    .unwrap_or_else(|| unresolved.clone());
+                let ci = match self.ci_state {
+                    Some(CiState::None) => "none (partial)".to_string(),
+                    Some(c) => c.as_str().to_string(),
+                    None => unresolved.clone(),
+                };
+                let summary = self
+                    .content_summary()
+                    .unwrap_or_else(|| unavailable.clone());
+                format!(
+                    "GitHub approval required: merge PR
+                     Repo: {repo}
+                     PR: {pr_num} — {title}
+                     Author: {author}
+                     CI: {ci}
+                     Summary: {summary}
+                     Enrichment: {status}"
+                )
+            }
+            "github.pull_request.update" => {
+                let repo = self.org_repo.as_deref().unwrap_or(&unresolved);
+                let pr_num = self
+                    .pr_number
+                    .map(|n| format!("#{n}"))
+                    .unwrap_or_else(|| unresolved.clone());
+                let title = self.pr_title.as_deref().unwrap_or(&unresolved);
+                let author = self
+                    .pr_author
+                    .as_deref()
+                    .map(|a| format!("@{a}"))
+                    .unwrap_or_else(|| unresolved.clone());
+                let change = self.target_summary.as_deref().unwrap_or("update");
+                format!(
+                    "GitHub approval required: update PR
+                     Repo: {repo}
+                     PR: {pr_num} — {title}
+                     Author: {author}
+                     Change: {change}
+                     Enrichment: {status}"
+                )
+            }
+            "github.issue.update" => {
+                let repo = self.org_repo.as_deref().unwrap_or(&unresolved);
+                let issue_num = self
+                    .issue_number
+                    .map(|n| format!("#{n}"))
+                    .unwrap_or_else(|| unresolved.clone());
+                let title = self.pr_title.as_deref().unwrap_or(&unresolved);
+                let author = self
+                    .pr_author
+                    .as_deref()
+                    .map(|a| format!("@{a}"))
+                    .unwrap_or_else(|| unresolved.clone());
+                let change = self.target_summary.as_deref().unwrap_or("update");
+                format!(
+                    "GitHub approval required: update issue
+                     Repo: {repo}
+                     Issue: {issue_num} — {title}
+                     Author: {author}
+                     Change: {change}
+                     Enrichment: {status}"
+                )
+            }
+            "github.git_ref.delete" => {
+                let repo = self.org_repo.as_deref().unwrap_or(&unresolved);
+                let ref_name = self.ref_name.as_deref().unwrap_or(&self.path);
+                format!(
+                    "GitHub approval required: delete git ref
+                     Repo: {repo}
+                     Ref: {ref_name}
+                     Enrichment: {status}"
+                )
+            }
+            "github.graphql.mutation" => {
+                let mutation = self.graphql_mutation.as_deref().unwrap_or("unknown");
+                let op = self.graphql_operation.as_deref().unwrap_or("anonymous");
+                let target = match (&self.org_repo, self.pr_number, &self.pr_title) {
+                    (Some(r), Some(n), Some(t)) => format!("{r} #{n} — {t}"),
+                    (Some(r), Some(n), None) => format!("{r} #{n} ({unresolved})"),
+                    _ => self
+                        .pull_request_id
+                        .as_ref()
+                        .map(|id| format!("id:{id} ({unresolved})"))
+                        .or_else(|| self.target_summary.clone())
+                        .unwrap_or_else(|| format!("{} {}", self.method, self.path)),
+                };
+                format!(
+                    "GitHub approval required: GraphQL mutation
+                     Mutation: {mutation} (op: {op})
+                     Target: {target}
+                     Enrichment: {status}"
+                )
+            }
+            _ => {
+                let repo = self.org_repo.as_deref().unwrap_or("n/a");
+                let details = self.target_summary.as_deref().unwrap_or("held by policy");
+                format!(
+                    "GitHub approval required: {}
+                     Repo: {repo}
+                     Target: {} {}
+                     Details: {details}
+                     Enrichment: {status}",
+                    self.action_class, self.method, self.path
+                )
+            }
         }
     }
 }
@@ -561,5 +943,104 @@ mod tests {
             ),
             CiState::None
         );
+    }
+    #[test]
+    fn card_formatting_covers_resolved_no_credential_partial_and_lookup_failed() {
+        let mut resolved = classify_card_base(
+            "PUT",
+            "/repos/openabdev/openab-sentinel/pulls/95/merge",
+            Some(br#"{"commit_title":"Merge #95"}"#),
+        );
+        resolved.pr_title = Some("Phase 3 approval cards".into());
+        resolved.pr_author = Some("pahud".into());
+        resolved.ci_state = Some(CiState::Success);
+        resolved.diff_stat = format_diff_stat(Some(3), Some(42), Some(10));
+        resolved.body_excerpt = format_body_excerpt(Some(
+            "Adds informed cards.
+Reuses Discord gate.",
+        ));
+        resolved.enrichment_status = "resolved".into();
+
+        let text = resolved.format_notification_text();
+        assert!(text.contains("openabdev/openab-sentinel"));
+        assert!(text.contains("#95 — Phase 3 approval cards"));
+        assert!(text.contains("@pahud"));
+        assert!(text.contains("CI: success"));
+        assert!(text.contains("3 files (+42/-10) | Adds informed cards. Reuses Discord gate."));
+        assert!(text.contains("Enrichment: resolved"));
+
+        // no_credential
+        let no_cred = classify_card_base(
+            "PUT",
+            "/repos/openabdev/openab-sentinel/pulls/95/merge",
+            None,
+        );
+        assert_eq!(no_cred.enrichment_status, "no_credential");
+        let no_cred_text = no_cred.format_notification_text();
+        assert!(no_cred_text.contains("unresolved (no_credential)"));
+        assert!(no_cred_text.contains("unavailable (no_credential)"));
+        assert!(no_cred_text.contains("Enrichment: no_credential"));
+
+        // partial
+        let mut partial = no_cred.clone();
+        partial.pr_title = Some("Partial PR".into());
+        partial.pr_author = Some("pahud".into());
+        partial.ci_state = Some(CiState::None);
+        partial.diff_stat = format_diff_stat(Some(1), Some(5), Some(0));
+        partial.enrichment_status = "partial".into();
+        let partial_text = partial.format_notification_text();
+        assert!(partial_text.contains("Partial PR"));
+        assert!(partial_text.contains("CI: none (partial)"));
+        assert!(partial_text.contains("1 file (+5/-0)"));
+        assert!(partial_text.contains("Enrichment: partial"));
+
+        // lookup_failed
+        let mut failed = no_cred;
+        failed.enrichment_status = "lookup_failed".into();
+        let failed_text = failed.format_notification_text();
+        assert!(failed_text.contains("unresolved (lookup_failed)"));
+        assert!(failed_text.contains("unavailable (lookup_failed)"));
+        assert!(failed_text.contains("Enrichment: lookup_failed"));
+    }
+
+    #[test]
+    fn non_merge_action_classes_render_identifying_fields_never_bare_id() {
+        let pr_upd = classify_card_base(
+            "PATCH",
+            "/repos/o/r/pulls/12",
+            Some(br#"{"state":"closed"}"#),
+        );
+        let pr_upd_text = pr_upd.format_notification_text();
+        assert!(pr_upd_text.contains("update PR"));
+        assert!(pr_upd_text.contains("o/r"));
+        assert!(pr_upd_text.contains("#12"));
+        assert!(pr_upd_text.contains("state=closed"));
+
+        let issue_upd = classify_card_base(
+            "PATCH",
+            "/repos/o/r/issues/34",
+            Some(br#"{"state":"closed","title":"Done"}"#),
+        );
+        let issue_upd_text = issue_upd.format_notification_text();
+        assert!(issue_upd_text.contains("update issue"));
+        assert!(issue_upd_text.contains("o/r"));
+        assert!(issue_upd_text.contains("#34"));
+        assert!(issue_upd_text.contains("state=closed"));
+
+        let ref_del = classify_card_base("DELETE", "/repos/o/r/git/refs/heads/main", None);
+        let ref_del_text = ref_del.format_notification_text();
+        assert!(ref_del_text.contains("delete git ref"));
+        assert!(ref_del_text.contains("o/r"));
+        assert!(ref_del_text.contains("heads/main"));
+
+        let gql = classify_card_base(
+            "POST",
+            "/graphql",
+            Some(br#"{"operationName":"CloseIt","query":"mutation CloseIt { closePullRequest(input:{pullRequestId:\"PR_9\"}) { clientMutationId } }"}"#),
+        );
+        let gql_text = gql.format_notification_text();
+        assert!(gql_text.contains("GraphQL mutation"));
+        assert!(gql_text.contains("closePullRequest"));
+        assert!(gql_text.contains("CloseIt"));
     }
 }

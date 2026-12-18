@@ -14,6 +14,7 @@ pub(super) struct Request<'a> {
     pub app: Arc<PtApp>,
     pub trail: Trail,
     pub ctx: Ctx,
+    pub route: &'a Route,
     pub req: Arc<HeldRequest>,
     pub headers: HeaderMap,
     pub bytes: Bytes,
@@ -46,6 +47,7 @@ pub(super) async fn run(r: Request<'_>) -> Response<Body> {
         app,
         trail,
         ctx,
+        route,
         req,
         headers,
         bytes,
@@ -90,7 +92,7 @@ pub(super) async fn run(r: Request<'_>) -> Response<Body> {
         Admission::Held(h) => h,
     };
     let token = app.polls.insert(&held.id, app.clock.now());
-    announce(&app, &ctx, &req.upstream.host, &held);
+    announce(&app, &ctx, route, &held, &req);
     let started = Arc::new(Started::new());
     // If the task is cut (shutdown past the wait), a forward that already passed
     // `forward_started` is `send_unknown`, never `dropped`; before it, `dropped`.

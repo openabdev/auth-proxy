@@ -97,19 +97,8 @@ paths = ["/v1/upload/"]
 """
 
 
-def exchange(port, raw, timeout=4.0, stall=None):
-    """Send raw bytes, read one response. Returns dict(status, headers, body, closed, head).
-
-    `stall` is a (bytes, seconds) pair: the bytes are sent after `raw`, then the client waits.
-    """
-    s = socket.create_connection(("127.0.0.1", port), 5)
-    s.settimeout(timeout)
-    try:
-        s.sendall(raw)
-        if stall:
-            time.sleep(stall[0])
-    except OSError:
-        pass
+def recv_response(s):
+    """Read one HTTP/1.1 response from an open socket `s` without closing it."""
     buf = b""
     closed = False
     try:
@@ -146,8 +135,25 @@ def exchange(port, raw, timeout=4.0, stall=None):
                 body += b
     except (socket.timeout, OSError):
         pass
-    s.close()
     return dict(status=status, headers=headers, body=body, closed=closed, head=head.decode(errors="replace"))
+
+
+def exchange(port, raw, timeout=4.0, stall=None):
+    """Send raw bytes, read one response. Returns dict(status, headers, body, closed, head).
+
+    `stall` is a (bytes, seconds) pair: the bytes are sent after `raw`, then the client waits.
+    """
+    s = socket.create_connection(("127.0.0.1", port), 5)
+    s.settimeout(timeout)
+    try:
+        s.sendall(raw)
+        if stall:
+            time.sleep(stall[0])
+    except OSError:
+        pass
+    res = recv_response(s)
+    s.close()
+    return res
 
 
 def build(method, path, headers, body=b"", host=AUTHORITY, add_host=True):
@@ -681,27 +687,52 @@ def pt08(c):
 def pt09(c):
     port = PORT_B
     out, ok = [], True
-    held = [socket.create_connection(("127.0.0.1", port), 5) for _ in range(3)]
-    for s in held:  # three idle connections hold the three permits
-        s.sendall(b"GET /discord/v1/x HTTP/1.1\r\nHost: " + AUTHORITY.encode() + b"\r\n")
-    time.sleep(0.2)
-    extra = socket.create_connection(("127.0.0.1", port), 5)
-    extra.settimeout(3)
+    # Use a dedicated instance with a long header_read_secs for the connection-cap subtest so
+    # busy runners cannot expire held keep-alive permits before the 4th connection probe runs.
+    limits_cfg = c.e.cur_cfg
+    cap_cfg = os.path.join(c.e.work, "config-cap.toml")
+    c.e.write_file(
+        cap_cfg,
+        pt_text(c.key, PORT_C, limits="max_connections = 3\nheader_read_secs = 30\nbody_read_secs = 30", probe=False),
+    )
+    c.e.start_passthrough(cap_cfg, PORT_C)
+    held = []
     try:
-        extra.sendall(build("GET", "/discord/v1/echo", c.good()))
-        data = extra.recv(4096)
-    except OSError:
-        data = b""
-    capped = data == b""
-    extra.close()
-    out.append(f"cap_closed={capped}")
-    ok &= capped
-    for s in held:
-        s.close()
-    time.sleep(1.5)
-    r = exchange(port, build("GET", "/discord/v1/echo", c.good()))
-    ok &= r["status"] == 200
-    out.append(f"after_cap={r['status']}")
+        for _ in range(3):
+            s = socket.create_connection(("127.0.0.1", PORT_C), 5)
+            s.settimeout(5)
+            held.append(s)
+            # Completing one HTTP/1.1 keep-alive request proves the listener accepted the socket
+            # and holds its permit open before the 4th connection arrives.
+            s.sendall(build("GET", "/discord/v1/echo", c.good()))
+            hr = recv_response(s)
+            ok &= hr["status"] == 200
+        extra = socket.create_connection(("127.0.0.1", PORT_C), 5)
+        extra.settimeout(3)
+        try:
+            extra.sendall(build("GET", "/discord/v1/echo", c.good()))
+            data = extra.recv(4096)
+        except OSError:
+            data = b""
+        capped = data == b""
+        extra.close()
+        out.append(f"cap_closed={capped}")
+        ok &= capped
+        for s in held:
+            s.close()
+        held.clear()
+        r = {"status": 0}
+        for _ in range(20):
+            r = exchange(PORT_C, build("GET", "/discord/v1/echo", c.good()))
+            if r["status"] == 200:
+                break
+            time.sleep(0.1)
+        ok &= r["status"] == 200
+        out.append(f"after_cap={r['status']}")
+    finally:
+        for s in held:
+            s.close()
+        c.e.start_passthrough(limits_cfg, port)
     # Header read timeout: half a header line.
     r = exchange(port, b"GET /discord/v1/x HTT", timeout=4, stall=(0, 0))
     ok &= r["status"] == 0 and r["closed"]

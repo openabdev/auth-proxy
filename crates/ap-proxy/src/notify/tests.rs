@@ -343,6 +343,35 @@ fn secret_file_must_be_a_regular_nonempty_short_file() {
     assert_eq!(read_secret_file(&odd).unwrap_err(), SecretError::Invalid);
 }
 
+#[test]
+fn secret_file_symlink_is_refused() {
+    let (s, target) = secret("sec-symlink", 0o600, &format!("{TOKEN}\n"));
+    let link = s.path().join("link");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    assert_eq!(
+        read_secret_file(&link).unwrap_err(),
+        SecretError::NotRegularFile
+    );
+}
+
+#[test]
+fn secret_file_fifo_is_refused_without_blocking() {
+    let s = Scratch::new("sec-fifo");
+    let fifo = s.path().join("secret.fifo");
+    let c_path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+    let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+    assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(read_secret_file(&fifo));
+    });
+    let res = rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("read_secret_file hung on FIFO");
+    assert_eq!(res.unwrap_err(), SecretError::NotRegularFile);
+}
+
 // ---------------------------------------------------------------- ambient proxy variables
 
 const PROXY_VARS: [&str; 6] = [

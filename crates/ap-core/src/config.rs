@@ -560,6 +560,11 @@ pub struct Route {
     /// blocking or holding traffic. Default false.
     #[serde(default)]
     pub dry_run: bool,
+    /// Passthrough routes only: optional absolute path to a regular file (mode 0600) holding a
+    /// proxy-owned read-only credential used for dry-run PR enrichment. Never read from caller
+    /// `Authorization` headers.
+    #[serde(default)]
+    pub enrichment_token_file: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -1270,6 +1275,20 @@ impl Config {
                     "route {:?}: dry_run is only valid on passthrough routes",
                     r.name
                 )));
+            }
+            if let Some(ref p) = r.enrichment_token_file {
+                if r.mode != RouteMode::Passthrough {
+                    return Err(invalid(format!(
+                        "route {:?}: enrichment_token_file is only valid on passthrough routes",
+                        r.name
+                    )));
+                }
+                if !p.starts_with('/') || p.len() > 1024 || p.bytes().any(|b| b == 0) {
+                    return Err(invalid(format!(
+                        "route {:?}: enrichment_token_file must be an absolute path",
+                        r.name
+                    )));
+                }
             }
             if r.hold_mode == HoldMode::Async
                 && !(r.mode == RouteMode::Passthrough
@@ -3179,6 +3198,46 @@ paths = ["/api/v10/channels/", "/api/v10/users/@me"]
             md[start..end].replace("<64 lowercase hex, sha256 of the issued apk_ key>", H64);
         let cfg = load(&toml_text).expect("runbook TOML example must validate verbatim");
         assert!(cfg.routes.iter().any(|r| r.name == "github" && r.dry_run));
+    }
+
+    #[test]
+    fn enrichment_token_file_requires_passthrough_route_and_absolute_path() {
+        let valid_cfg = pt_base().replace(
+            "mode = \"passthrough\"",
+            "mode = \"passthrough\"\ndry_run = true\nenrichment_token_file = \"/etc/ap/github-readonly-token\"",
+        );
+        let cfg = load(&valid_cfg).expect("absolute enrichment_token_file on passthrough route");
+        assert_eq!(
+            cfg.routes[0].enrichment_token_file.as_deref(),
+            Some("/etc/ap/github-readonly-token")
+        );
+
+        let rel = pt_base().replace(
+            "mode = \"passthrough\"",
+            "mode = \"passthrough\"\nenrichment_token_file = \"relative/token\"",
+        );
+        expect_invalid(&rel, "enrichment_token_file must be an absolute path");
+
+        let broker = format!(
+            r#"
+version = 1
+[listen]
+proxy = "127.0.0.1:8443"
+[limits]
+max_body_bytes = 1024
+[[identity]]
+name = "a"
+caller_key_sha256 = "{H64}"
+[[route]]
+name = "r"
+host = "api.github.com"
+enrichment_token_file = "/etc/ap/github-readonly-token"
+"#
+        );
+        expect_invalid(
+            &broker,
+            "enrichment_token_file is only valid on passthrough routes",
+        );
     }
 
     #[test]

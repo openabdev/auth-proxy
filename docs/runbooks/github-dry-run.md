@@ -28,6 +28,8 @@ name = "github"
 host = "api.github.com"
 mode = "passthrough"
 dry_run = true
+# Optional proxy-owned read-only token file (mode 0600) for PR enrichment:
+# enrichment_token_file = "/etc/ap/github-readonly-token"
 
 [[grant]]
 identity = "muse"
@@ -52,10 +54,32 @@ decision = "hold"
 graphql_mutations = ["mergePullRequest"]
 ```
 
-## Enrichment & Credential Scope
+## Enrichment & Credential Scope (F4 Option A)
 
 - Caller `Authorization` headers are **never** used or forwarded for PR enrichment.
-- Until a proxy-owned read-only credential is configured, merge `would_hold` events degrade explicitly to `enrichment_status = "no_credential"` (with `pr_title`, `pr_author`, and `ci_state` as `null`), or `"no_id"` when no PR identifier is present in a GraphQL `mergePullRequest` payload, and `"not_applicable"` for non-merge holds.
+- To enable background PR metadata & CI enrichment (`pr_title`, `pr_author`, `ci_state`), configure `enrichment_token_file` on the `[[route]]` block pointing to a mode-`0600` regular file owned by the proxy service user:
+
+  ```bash
+  sudo install -m 0600 -o ap-proxy -g ap-proxy /dev/null /etc/ap/github-readonly-token
+  # Write a fine-grained GitHub PAT (read-only: Metadata, Pull requests, Commit statuses, Checks).
+  # `read -rs` disables echo and keeps the token out of shell history; bash's builtin `printf`
+  # never spawns a subprocess or exposes the token in `/proc/<pid>/cmdline`.
+  sudo bash -c 'umask 077; IFS= read -rs -p "GitHub PAT: " tok; printf "\n" >&2; printf "%s\n" "$tok" > /etc/ap/github-readonly-token; unset tok'
+  ```
+
+  Then uncomment `enrichment_token_file = "/etc/ap/github-readonly-token"` on `[[route]]` and restart `ap-proxy`.
+
+- **Token file requirements, rotation, and expiry**:
+  - **File type, mode, and owner**: The file must be a regular file (symlinks and special files such as FIFOs are rejected at open time with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`), mode `0600` (refused if any group/other permission bits are set), owned by the `ap-proxy` service user (`ap-proxy:ap-proxy`).
+  - **Read once at startup & rotation**: `enrichment_token_file` is read **once at startup** — editing the file has no effect on a running `ap-proxy` process. To rotate the token, write the new token to a staging file in the same directory with mode `0600` and owner `ap-proxy:ap-proxy`, atomically replace the target (`mv`), and restart `ap-proxy`.
+  - **Expiry / revocation**: If the proxy-owned token expires or is revoked, upstream enrichment lookups receive `401`/`403` and emit `enrichment_status = "lookup_failed"` on `would_hold` audit events. Dry-run request forwarding is unaffected, and Sentinel **never** falls back to the caller's `Authorization` header.
+- Explicit `enrichment_status` values:
+  - `"resolved"`: PR metadata and CI status were fetched using the proxy-owned credential.
+  - `"partial"`: PR metadata was fetched, but CI status is `none` or unavailable.
+  - `"no_credential"`: no `enrichment_token_file` is configured on the route.
+  - `"no_id"`: no PR identifier is present (e.g. a GraphQL `mergePullRequest` payload without `pullRequestId`).
+  - `"lookup_failed"`: the proxy-owned credential lacked access (e.g. 401/403) or upstream failed/timed out.
+  - `"not_applicable"`: non-merge holds.
 - `ci_state` (when populated) is normalized across both REST and GraphQL to lowercase `success | failure | pending | error | none`.
 
 ## Dry-Run Exit-Criteria Audit Query

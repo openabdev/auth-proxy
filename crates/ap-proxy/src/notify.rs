@@ -26,8 +26,7 @@ pub const TELEGRAM_API: &str = "https://api.telegram.org";
 /// Telegram Bot API `sendMessage` text limit (UTF-16 code units; also caps `chars().count() <= 4096`).
 pub const MAX_TELEGRAM_TEXT_LEN: usize = 4096;
 
-/// Truncation marker aligned with the approval page and GitHub card convention.
-const TRUNCATION_MARKER: &str = "… [truncated]";
+use ap_core::github::TRUNCATION_MARKER;
 
 fn take_utf16_budget(s: &str, max_units: usize) -> &str {
     let mut used = 0usize;

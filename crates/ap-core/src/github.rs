@@ -1549,7 +1549,7 @@ Reuses Discord gate.",
             "PATCH",
             "/repos/o/r/issues/7",
             Some(
-                serde_json::json!({"title": format!("Ship\u{FE00}\u{180B}\u{115F}\u{3164}\u{E000} now")})
+                serde_json::json!({"title": "Ship\u{FE00}\u{180B}\u{115F}\u{3164}\u{E000} now"})
                     .to_string()
                     .as_bytes(),
             ),

@@ -130,9 +130,10 @@ fn announce(
             ap_core::github::classify_card_base(&req.method, &req.path, Some(&req.body));
         app.hold.set_github_card(&held.id, base_card);
     }
-    let (Some(notifier), Some(base)) = (app.notifier.clone(), app.approval_base.clone()) else {
+    let notify_target = app.notifier.clone().zip(app.approval_base.clone());
+    if !github_route && notify_target.is_none() {
         return;
-    };
+    }
     let view_base = app.view_base.clone();
     let app = Arc::clone(app);
     let (ctx, route_clone, host, id, digest) = (
@@ -159,6 +160,9 @@ fn announce(
             formatted
         } else {
             crate::notify::TEXT.to_string()
+        };
+        let Some((notifier, base)) = notify_target else {
+            return;
         };
         let (url, buttons) = match &view_base {
             Some(view) => (

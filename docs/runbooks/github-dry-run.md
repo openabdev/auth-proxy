@@ -61,12 +61,18 @@ graphql_mutations = ["mergePullRequest"]
 
   ```bash
   sudo install -m 0600 -o ap-proxy -g ap-proxy /dev/null /etc/ap/github-readonly-token
-  # Write a fine-grained GitHub PAT (read-only: Metadata, Pull requests, Commit statuses, Checks)
-  printf %s
- github_pat_... | sudo tee /etc/ap/github-readonly-token >/dev/null
+  # Write a fine-grained GitHub PAT (read-only: Metadata, Pull requests, Commit statuses, Checks).
+  # `read -rs` disables echo and keeps the token out of shell history; bash's builtin `printf`
+  # never spawns a subprocess or exposes the token in `/proc/<pid>/cmdline`.
+  sudo bash -c 'umask 077; IFS= read -rs -p "GitHub PAT: " tok; printf "\n" >&2; printf "%s\n" "$tok" > /etc/ap/github-readonly-token; unset tok'
   ```
 
-  Then uncomment `enrichment_token_file = "/etc/ap/github-readonly-token"` on `[[route]]` and restart `ap-proxy`. The file is read once at startup and refused if group/other permission bits are set.
+  Then uncomment `enrichment_token_file = "/etc/ap/github-readonly-token"` on `[[route]]` and restart `ap-proxy`.
+
+- **Token file requirements, rotation, and expiry**:
+  - **File type, mode, and owner**: The file must be a regular file (symlinks and special files such as FIFOs are rejected at open time with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`), mode `0600` (refused if any group/other permission bits are set), owned by the `ap-proxy` service user (`ap-proxy:ap-proxy`).
+  - **Read once at startup & rotation**: `enrichment_token_file` is read **once at startup** — editing the file has no effect on a running `ap-proxy` process. To rotate the token, write the new token to a staging file in the same directory with mode `0600` and owner `ap-proxy:ap-proxy`, atomically replace the target (`mv`), and restart `ap-proxy`.
+  - **Expiry / revocation**: If the proxy-owned token expires or is revoked, upstream enrichment lookups receive `401`/`403` and emit `enrichment_status = "lookup_failed"` on `would_hold` audit events. Dry-run request forwarding is unaffected, and Sentinel **never** falls back to the caller's `Authorization` header.
 - Explicit `enrichment_status` values:
   - `"resolved"`: PR metadata and CI status were fetched using the proxy-owned credential.
   - `"partial"`: PR metadata was fetched, but CI status is `none` or unavailable.

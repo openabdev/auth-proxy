@@ -84,6 +84,13 @@ pub struct PtApp {
     /// Optional proxy-owned read-only credentials keyed by route name for dry-run PR enrichment.
     /// Never populated from caller `Authorization` headers.
     pub(crate) enrichment_tokens: std::collections::HashMap<String, http::HeaderValue>,
+    /// Bounds concurrent background dry-run enrichment lookups so callers cannot exhaust
+    /// the proxy's upstream budget.
+    pub(crate) enrichment_slots: Arc<tokio::sync::Semaphore>,
+    /// Tracks `(route_name, pr_key)` pairs with an in-flight enrichment lookup to coalesce
+    /// duplicate requests for the same PR.
+    pub(crate) enrichment_inflight:
+        Arc<std::sync::Mutex<std::collections::HashSet<(String, String)>>>,
     #[cfg(any(test, feature = "matrix-upstream"))]
     pub(crate) pause: pause::Pause,
 }
@@ -251,6 +258,8 @@ impl PtApp {
             durable: None,
             clock: Arc::new(SystemClock),
             enrichment_tokens: std::collections::HashMap::new(),
+            enrichment_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_ENRICHMENTS)),
+            enrichment_inflight: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             #[cfg(any(test, feature = "matrix-upstream"))]
             pause: pause::Pause::new(),
         })
@@ -987,6 +996,45 @@ pub async fn handle(app: Arc<PtApp>, req: Request<Body>) -> Result<Response<Body
     Ok(response)
 }
 
+/// Maximum number of concurrent background dry-run enrichment lookups.
+const MAX_CONCURRENT_ENRICHMENTS: usize = 4;
+
+/// Maximum upstream response body size read for any single enrichment call (1 MiB).
+const MAX_ENRICHMENT_BODY_BYTES: usize = 1024 * 1024;
+
+/// Removes an in-flight enrichment key on drop (normal completion, timeout, cancellation, or panic).
+struct InflightGuard {
+    inflight: Arc<std::sync::Mutex<std::collections::HashSet<(String, String)>>>,
+    key: (String, String),
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut set) = self.inflight.lock() {
+            set.remove(&self.key);
+        }
+    }
+}
+
+/// Read an upstream enrichment response body up to `max_bytes`. Returns `None` if reading
+/// fails or the body exceeds `max_bytes`.
+async fn read_bounded_body(mut resp: reqwest::Response, max_bytes: usize) -> Option<Vec<u8>> {
+    if resp
+        .content_length()
+        .is_some_and(|len| len > max_bytes as u64)
+    {
+        return None;
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.ok()? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return None;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Some(buf)
+}
+
 /// Build a GitHub enrichment request with standard headers and the proxy-owned credential.
 fn enrichment_request(
     client: &reqwest::Client,
@@ -1058,9 +1106,30 @@ fn emit_dry_run_would_hold(
     // Case 1: GraphQL mergePullRequest with a `pullRequestId` node ID -> `node(id:)` lookup.
     if let Some(pr_id) = classified.pull_request_id {
         rec.enrichment_status = Some("lookup_failed".to_string());
+        let dedup_key = (route.name.clone(), format!("gql:{pr_id}"));
+        let Ok(permit) = app.enrichment_slots.clone().try_acquire_owned() else {
+            app.audit.write_would_hold(&rec);
+            return;
+        };
+        let inserted = app
+            .enrichment_inflight
+            .lock()
+            .map(|mut set| set.insert(dedup_key.clone()))
+            .unwrap_or(false);
+        if !inserted {
+            drop(permit);
+            app.audit.write_would_hold(&rec);
+            return;
+        }
+        let guard = InflightGuard {
+            inflight: Arc::clone(&app.enrichment_inflight),
+            key: dedup_key,
+        };
         let app_bg = Arc::clone(app);
         let gql_url = forward::upstream_url(route, "/graphql");
         tokio::spawn(async move {
+            let _permit = permit;
+            let _guard = guard;
             let _ = tokio::time::timeout(Duration::from_secs(2), async {
                 let query = serde_json::json!({
                     "query": "query($id: ID!) { node(id: $id) { ... on PullRequest { number title author { login } repository { nameWithOwner } commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } } } }",
@@ -1076,7 +1145,7 @@ fn emit_dry_run_would_hold(
                 .body(query.to_string());
                 if let Ok(resp) = req.send().await {
                     if resp.status().is_success() {
-                        if let Ok(bytes) = resp.bytes().await {
+                        if let Some(bytes) = read_bounded_body(resp, MAX_ENRICHMENT_BODY_BYTES).await {
                             if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
                                 if let Some(node) = val.get("data").and_then(|d| d.get("node")) {
                                     rec.org_repo = node
@@ -1136,11 +1205,32 @@ fn emit_dry_run_would_hold(
     };
 
     rec.enrichment_status = Some("lookup_failed".to_string());
+    let dedup_key = (route.name.clone(), format!("rest:{org_repo}#{pr_number}"));
+    let Ok(permit) = app.enrichment_slots.clone().try_acquire_owned() else {
+        app.audit.write_would_hold(&rec);
+        return;
+    };
+    let inserted = app
+        .enrichment_inflight
+        .lock()
+        .map(|mut set| set.insert(dedup_key.clone()))
+        .unwrap_or(false);
+    if !inserted {
+        drop(permit);
+        app.audit.write_would_hold(&rec);
+        return;
+    }
+    let guard = InflightGuard {
+        inflight: Arc::clone(&app.enrichment_inflight),
+        key: dedup_key,
+    };
     let app_bg = Arc::clone(app);
     let pr_url = forward::upstream_url(route, &format!("/repos/{org_repo}/pulls/{pr_number}"));
     let route_clone = route.clone();
 
     tokio::spawn(async move {
+        let _permit = permit;
+        let _guard = guard;
         let _ = tokio::time::timeout(Duration::from_secs(2), async {
             let req = enrichment_request(
                 &app_bg.client,
@@ -1150,7 +1240,8 @@ fn emit_dry_run_would_hold(
             );
             if let Ok(resp) = req.send().await {
                 if resp.status().is_success() {
-                    if let Ok(pr_bytes) = resp.bytes().await {
+                    if let Some(pr_bytes) = read_bounded_body(resp, MAX_ENRICHMENT_BODY_BYTES).await
+                    {
                         if let Ok(pr_json) = serde_json::from_slice::<serde_json::Value>(&pr_bytes)
                         {
                             rec.pr_title = pr_json
@@ -1178,11 +1269,11 @@ fn emit_dry_run_would_hold(
                                     &enrichment_auth,
                                 );
                                 let status_json = match sreq.send().await {
-                                    Ok(sresp) if sresp.status().is_success() => sresp
-                                        .bytes()
-                                        .await
-                                        .ok()
-                                        .and_then(|b| serde_json::from_slice(&b).ok()),
+                                    Ok(sresp) if sresp.status().is_success() => {
+                                        read_bounded_body(sresp, MAX_ENRICHMENT_BODY_BYTES)
+                                            .await
+                                            .and_then(|b| serde_json::from_slice(&b).ok())
+                                    }
                                     _ => None,
                                 };
 
@@ -1223,7 +1314,9 @@ fn emit_dry_run_would_hold(
                                         .get(header::LINK)
                                         .and_then(|v| v.to_str().ok())
                                         .and_then(ap_core::github::CiState::parse_next_link);
-                                    let Ok(cbytes) = cresp.bytes().await else {
+                                    let Some(cbytes) =
+                                        read_bounded_body(cresp, MAX_ENRICHMENT_BODY_BYTES).await
+                                    else {
                                         cr_ok = false;
                                         truncated = true;
                                         break;

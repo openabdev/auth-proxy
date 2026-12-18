@@ -237,6 +237,34 @@ async fn serve(
             .unwrap());
     }
     if parts.method == hyper::Method::GET
+        && parts
+            .uri
+            .path()
+            .starts_with("/repos/enrich-slow/enrich-repo/pulls/")
+    {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        return Ok(hyper::Response::builder()
+            .status(200)
+            .header("content-type", "application/json")
+            .body(full(r#"{"title":"Slow PR","user":{"login":"pahud"}}"#))
+            .unwrap());
+    }
+    if parts.method == hyper::Method::GET
+        && parts.uri.path() == "/repos/enrich-oversize/enrich-repo/pulls/99"
+    {
+        let pad = "x".repeat(super::MAX_ENRICHMENT_BODY_BYTES + 2048);
+        let body = format!(r#"{{"title":"{pad}","user":{{"login":"pahud"}}}}"#);
+        return Ok(hyper::Response::builder()
+            .status(200)
+            .header("content-type", "application/json")
+            .body(
+                Full::new(Bytes::from(body))
+                    .map_err(|never: Infallible| match never {})
+                    .boxed_unsync(),
+            )
+            .unwrap());
+    }
+    if parts.method == hyper::Method::GET
         && parts.uri.path() == "/repos/enrich-partial/enrich-repo/pulls/7"
     {
         return Ok(hyper::Response::builder()
@@ -3984,6 +4012,104 @@ graphql_mutations = ["mergePullRequest"]
         assert_eq!(partial_ev["pr_title"], "Partial PR");
         assert_eq!(partial_ev["pr_author"], "pahud");
         assert_eq!(partial_ev["ci_state"], "none");
+    }
+
+    #[tokio::test]
+    async fn dry_run_enrichment_coalesces_duplicates_and_bounds_concurrency() {
+        let (mock, f, _dir) = setup_dry_run_with_token("ghp_proxy_bound_r2").await;
+
+        // Phase A: 8 rapid duplicate requests for the same PR coalesce to 1 upstream lookup.
+        for _ in 0..8 {
+            let req = f
+                .builder(
+                    &f.key,
+                    "PUT",
+                    "/discord/repos/enrich-slow/enrich-repo/pulls/1/merge",
+                )
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{}"#))
+                .unwrap();
+            let (p, _) = f.send(req).await.unwrap();
+            assert_eq!(p.status.as_u16(), 200);
+        }
+        let phase_a_events = wait_for_would_hold_lines(&f, 8).await;
+        let dup_pr_hits = mock
+            .recorded()
+            .into_iter()
+            .filter(|r| r.method == "GET" && r.uri == "/repos/enrich-slow/enrich-repo/pulls/1")
+            .count();
+        assert_eq!(dup_pr_hits, 1, "duplicate PR lookups must coalesce to 1");
+        let phase_a_failed = phase_a_events
+            .iter()
+            .filter(|e| e["enrichment_status"] == "lookup_failed")
+            .count();
+        assert_eq!(phase_a_failed, 7, "coalesced duplicates emit lookup_failed");
+
+        // Phase B: 10 rapid distinct PR requests must be capped at MAX_CONCURRENT_ENRICHMENTS.
+        for pr_num in 10..20 {
+            let req = f
+                .builder(
+                    &f.key,
+                    "PUT",
+                    &format!("/discord/repos/enrich-slow/enrich-repo/pulls/{pr_num}/merge"),
+                )
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{}"#))
+                .unwrap();
+            let (p, _) = f.send(req).await.unwrap();
+            assert_eq!(p.status.as_u16(), 200);
+        }
+        let all_events = wait_for_would_hold_lines(&f, 18).await;
+        let distinct_hits = mock
+            .recorded()
+            .into_iter()
+            .filter(|r| {
+                r.method == "GET"
+                    && r.uri.starts_with("/repos/enrich-slow/enrich-repo/pulls/1")
+                    && r.uri != "/repos/enrich-slow/enrich-repo/pulls/1"
+            })
+            .count();
+        assert!(
+            distinct_hits <= super::MAX_CONCURRENT_ENRICHMENTS,
+            "expected <= {} concurrent enrichment lookups, got {distinct_hits}",
+            super::MAX_CONCURRENT_ENRICHMENTS
+        );
+        let phase_b_failed = all_events
+            .iter()
+            .filter(|e| {
+                e["pr_number"]
+                    .as_u64()
+                    .is_some_and(|n| (10..20).contains(&n))
+                    && e["enrichment_status"] == "lookup_failed"
+            })
+            .count();
+        assert_eq!(
+            phase_b_failed,
+            10 - distinct_hits,
+            "excess requests beyond semaphore cap must degrade to lookup_failed"
+        );
+    }
+
+    #[tokio::test]
+    async fn dry_run_enrichment_rejects_oversized_response_body() {
+        let (_mock, f, _dir) = setup_dry_run_with_token("ghp_proxy_oversize_r2").await;
+
+        let req = f
+            .builder(
+                &f.key,
+                "PUT",
+                "/discord/repos/enrich-oversize/enrich-repo/pulls/99/merge",
+            )
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{}"#))
+            .unwrap();
+        let (p, _) = f.send(req).await.unwrap();
+        assert_eq!(p.status.as_u16(), 200);
+
+        let events = wait_for_would_hold_lines(&f, 1).await;
+        let ev = &events[0];
+        assert_eq!(ev["enrichment_status"], "lookup_failed");
+        assert!(ev["pr_title"].is_null());
     }
 
     #[test]

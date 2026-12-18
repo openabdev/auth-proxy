@@ -10,7 +10,7 @@
 use std::fmt;
 use std::future::Future;
 use std::io::Read;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::pin::Pin;
 use std::time::Duration;
@@ -108,11 +108,22 @@ impl fmt::Display for SecretError {
 
 impl std::error::Error for SecretError {}
 
-/// Read a secret from `path`. The file must be a regular file with no group or other permission
-/// bits (checked on the opened file, so a swap between check and read cannot help). Trailing
-/// whitespace and newlines are trimmed.
+/// Read a secret from `path`. The file is opened with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` so
+/// symlinks are refused and special files (such as FIFOs) cannot block. It must be a regular file
+/// with no group or other permission bits (checked on the opened descriptor, so a swap between
+/// check and read cannot help). Trailing whitespace and newlines are trimmed.
 pub fn read_secret_file(path: &Path) -> Result<String, SecretError> {
-    let file = std::fs::File::open(path).map_err(|_| SecretError::Unreadable)?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|e| {
+            if e.raw_os_error() == Some(libc::ELOOP) {
+                SecretError::NotRegularFile
+            } else {
+                SecretError::Unreadable
+            }
+        })?;
     let meta = file.metadata().map_err(|_| SecretError::Unreadable)?;
     if !meta.is_file() {
         return Err(SecretError::NotRegularFile);

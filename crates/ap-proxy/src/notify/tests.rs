@@ -525,3 +525,44 @@ async fn notification_text_strips_query_and_fragment_from_path() {
         assert!(!text.contains(forbidden), "text leaked {forbidden}");
     }
 }
+
+#[tokio::test]
+async fn notification_text_enforces_final_telegram_4096_cap_and_preserves_approval_url() {
+    let (base, seen, _) = server(Some(ok())).await;
+    let long_card = "C".repeat(3500);
+    let long_path = format!("/repos/org/repo/pulls/99/merge/{}", "p".repeat(1200));
+    let dirty = RequestSummary {
+        method: "PUT",
+        host: "api.github.com",
+        path: &long_path,
+    };
+    notifier(&base)
+        .notify(REQ_ID, &long_card, dirty, URL, None)
+        .await
+        .unwrap();
+    let s = seen.lock().unwrap()[0].clone();
+    let json: serde_json::Value = serde_json::from_str(&s.body).unwrap();
+    let text = json["text"].as_str().unwrap();
+    assert!(
+        text.chars().count() <= MAX_TELEGRAM_TEXT_LEN,
+        "chars={} > {MAX_TELEGRAM_TEXT_LEN}",
+        text.chars().count()
+    );
+    assert!(
+        text.encode_utf16().count() <= MAX_TELEGRAM_TEXT_LEN,
+        "utf16={} > {MAX_TELEGRAM_TEXT_LEN}",
+        text.encode_utf16().count()
+    );
+    assert!(
+        text.contains(TRUNCATION_MARKER),
+        "expected truncation marker in final text"
+    );
+    assert!(
+        text.contains(URL),
+        "expected approval URL to be preserved in final text"
+    );
+    assert!(
+        text.contains(REQ_ID),
+        "expected request id to be preserved in final text"
+    );
+}

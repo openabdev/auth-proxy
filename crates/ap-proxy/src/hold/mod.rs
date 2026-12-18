@@ -279,6 +279,7 @@ impl Table {
                 tx: Some(tx),
                 nonce: nonce.clone(),
                 view_token: view_token.clone(),
+                github_card: None,
             },
         );
         Admission::Held(Held {
@@ -357,6 +358,7 @@ impl Table {
                 tx: Some(tx),
                 nonce: nonce.clone(),
                 view_token: view_token.clone(),
+                github_card: None,
             },
         );
         Admission::Held(Held {
@@ -406,6 +408,7 @@ impl Table {
                     let decision = Decision::Approved {
                         approver: approver.to_string(),
                         confirm: ConfirmTx(ctx),
+                        github_card: entry.github_card.clone().map(Box::new),
                     };
                     match entry.tx.take().map(|tx| tx.send(decision)) {
                         Some(Ok(())) => crx,
@@ -616,6 +619,7 @@ impl Table {
                 let decision = Decision::Approved {
                     approver: approver.to_string(),
                     confirm: ConfirmTx(ctx),
+                    github_card: entry.github_card.clone().map(Box::new),
                 };
                 match entry.tx.take().map(|tx| tx.send(decision)) {
                     Some(Ok(())) => CallbackTransition::ApproveStarted(crx),
@@ -665,6 +669,14 @@ impl Table {
 
     /// What the approval API may show about `id`. Credential header values are left out, and
     /// request content is present only while the entry is `Pending`.
+    /// Attach a built GitHub approval card to a still-pending entry.
+    pub fn set_github_card(&self, id: &str, card: ap_core::github::GitHubCard) {
+        let mut g = self.lock();
+        if let Some(e) = g.pending.get_mut(id) {
+            e.github_card = Some(card);
+        }
+    }
+
     pub fn view(&self, id: &str) -> Option<View> {
         view_in(&self.lock(), id, self.limits.hold)
     }
@@ -713,6 +725,7 @@ fn view_in(g: &Inner, id: &str, hold: Duration) -> Option<View> {
                 headers,
                 held_secs: held.as_secs(),
                 remaining_secs: remaining.as_secs(),
+                github_card: e.github_card.clone(),
             }),
         });
     }

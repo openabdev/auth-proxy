@@ -14,6 +14,7 @@ pub(super) struct Request<'a> {
     pub app: Arc<PtApp>,
     pub trail: Trail,
     pub ctx: Ctx,
+    pub route: &'a Route,
     pub req: Arc<HeldRequest>,
     pub headers: HeaderMap,
     pub bytes: Bytes,
@@ -28,6 +29,7 @@ pub(super) struct Request<'a> {
 struct Drive {
     app: Arc<PtApp>,
     trail: Trail,
+    route: Route,
     req: Arc<HeldRequest>,
     guard: Guard,
     fin: FinishGuard,
@@ -46,6 +48,7 @@ pub(super) async fn run(r: Request<'_>) -> Response<Body> {
         app,
         trail,
         ctx,
+        route,
         req,
         headers,
         bytes,
@@ -90,7 +93,7 @@ pub(super) async fn run(r: Request<'_>) -> Response<Body> {
         Admission::Held(h) => h,
     };
     let token = app.polls.insert(&held.id, app.clock.now());
-    announce(&app, &ctx, &req.upstream.host, &held);
+    announce(&app, &ctx, route, &held, &req);
     let started = Arc::new(Started::new());
     // If the task is cut (shutdown past the wait), a forward that already passed
     // `forward_started` is `send_unknown`, never `dropped`; before it, `dropped`.
@@ -134,6 +137,7 @@ pub(super) async fn run(r: Request<'_>) -> Response<Body> {
     tasks.spawn(drive(Drive {
         app,
         trail,
+        route: route.clone(),
         req,
         guard,
         fin,
@@ -153,6 +157,7 @@ async fn drive(d: Drive) {
     let Drive {
         app,
         trail,
+        route,
         req,
         mut guard,
         fin,
@@ -210,7 +215,35 @@ async fn drive(d: Drive) {
     };
     guard.record(&decision);
     match decision {
-        Decision::Approved { confirm, approver } => {
+        Decision::Approved {
+            confirm,
+            approver,
+            github_card,
+        } => {
+            let mut headers = headers;
+            let bytes = match enforce_merge_head_sha(
+                &app,
+                &route,
+                github_card.as_deref(),
+                &mut headers,
+                bytes,
+            )
+            .await
+            {
+                Ok(b) => b,
+                Err(reason) => {
+                    confirm.send(Confirm::ConnectFailed);
+                    guard.phase = Phase::Done;
+                    guard.write(
+                        "head_sha_mismatch",
+                        Some(&approver),
+                        Some(reason),
+                        Some(409),
+                    );
+                    fin.finish(Final::SendFailed);
+                    return;
+                }
+            };
             guard.phase = Phase::Approved;
             let out = forward(
                 &app,

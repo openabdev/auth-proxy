@@ -111,20 +111,55 @@ const NOTIFY_CAP: Duration = Duration::from_secs(15);
 /// Option C links to the entry's page. Buttons mode links to the no-login one-time view and adds
 /// the approve and deny buttons, whose callback data carries the entry id and the hold's nonce.
 /// Nothing here waits for the result.
-fn announce(app: &Arc<PtApp>, ctx: &Ctx, host: &str, held: &crate::hold::Held) {
+fn is_github_route(route: &Route) -> bool {
+    route.name == "github"
+        || route.host.eq_ignore_ascii_case("api.github.com")
+        || route.enrichment_token_file.is_some()
+}
+
+fn announce(
+    app: &Arc<PtApp>,
+    ctx: &Ctx,
+    route: &Route,
+    held: &crate::hold::Held,
+    req: &HeldRequest,
+) {
+    let github_route = is_github_route(route);
+    if github_route {
+        let base_card =
+            ap_core::github::classify_card_base(&req.method, &req.path, Some(&req.body));
+        app.hold.set_github_card(&held.id, base_card);
+    }
     let (Some(notifier), Some(base)) = (app.notifier.clone(), app.approval_base.clone()) else {
         return;
     };
     let view_base = app.view_base.clone();
     let app = Arc::clone(app);
-    let (ctx, host, id, digest) = (
+    let (ctx, route_clone, host, id, digest) = (
         ctx.clone(),
-        host.to_string(),
+        route.clone(),
+        req.upstream.host.clone(),
         held.id.clone(),
         held.digest.clone(),
     );
+    let (req_method, req_path, req_body) = (req.method.clone(), req.path.clone(), req.body.clone());
     let (nonce, token) = (held.nonce.clone(), held.view_token.clone());
     tokio::spawn(async move {
+        let text = if github_route {
+            let card = super::github_enrich::enrich_card(
+                &app,
+                &route_clone,
+                &req_method,
+                &req_path,
+                Some(&req_body),
+            )
+            .await;
+            let formatted = card.format_notification_text();
+            app.hold.set_github_card(&id, card);
+            formatted
+        } else {
+            crate::notify::TEXT.to_string()
+        };
         let (url, buttons) = match &view_base {
             Some(view) => (
                 format!("{view}/view/{token}"),
@@ -142,7 +177,7 @@ fn announce(app: &Arc<PtApp>, ctx: &Ctx, host: &str, held: &crate::hold::Held) {
         };
         let sent = tokio::time::timeout(
             NOTIFY_CAP,
-            notifier.notify(&id, crate::notify::TEXT, summary, &url, buttons.as_ref()),
+            notifier.notify(&id, &text, summary, &url, buttons.as_ref()),
         )
         .await;
         if !matches!(sent, Ok(Ok(()))) {
@@ -557,6 +592,7 @@ pub(super) async fn run(r: Request<'_>) -> Result<Response<Body>, ConnAbort> {
             app,
             trail,
             ctx,
+            route,
             req,
             headers,
             bytes,
@@ -596,7 +632,7 @@ pub(super) async fn run(r: Request<'_>) -> Result<Response<Body>, ConnAbort> {
     // anything. The entry's state does not depend on the outcome, so a failure only leaves a
     // `notify_failed` line.
     if held.superseded.is_none() || app.view_base.is_some() {
-        announce(&app, &ctx, &req.upstream.host, &held);
+        announce(&app, &ctx, route, &held, &req);
     }
     let mut guard = Guard {
         app: Arc::clone(&app),
@@ -648,7 +684,34 @@ pub(super) async fn run(r: Request<'_>) -> Result<Response<Body>, ConnAbort> {
     };
     guard.record(&decision);
     match decision {
-        Decision::Approved { confirm, approver } => {
+        Decision::Approved {
+            confirm,
+            approver,
+            github_card,
+        } => {
+            let mut headers = headers;
+            let bytes = match enforce_merge_head_sha(
+                &app,
+                route,
+                github_card.as_deref(),
+                &mut headers,
+                bytes,
+            )
+            .await
+            {
+                Ok(b) => b,
+                Err(reason) => {
+                    confirm.send(Confirm::ConnectFailed);
+                    guard.phase = Phase::Done;
+                    guard.write(
+                        "head_sha_mismatch",
+                        Some(&approver),
+                        Some(reason),
+                        Some(409),
+                    );
+                    return Ok(refuse_head_sha_mismatch(&app, &trail));
+                }
+            };
             guard.phase = Phase::Approved;
             forward_approved(Forward {
                 app,
@@ -845,4 +908,85 @@ async fn forward_approved(f: Forward<'_>) -> Result<Response<Body>, ConnAbort> {
     *response.status_mut() = status;
     *response.headers_mut() = out_headers;
     Ok(response)
+}
+
+/// Enforce TOCTOU head SHA pinning for approved GitHub merge requests.
+///
+/// If the held card was enriched with a `head_sha`:
+/// 1. Revalidate the live PR head SHA upstream using ONLY the route's proxy-owned read-only
+///    credential; fail closed if it cannot be verified or moved (`sha1 -> sha2`).
+/// 2. For REST merge requests, reject any caller-supplied `sha` that disagrees with `pinned_sha`
+///    and inject `"sha": pinned_sha` into the forwarded JSON body (clearing `content-length` so
+///    reqwest recomputes it).
+/// 3. For GraphQL merge requests, reject any caller-supplied `expectedHeadOid` that disagrees
+///    with `pinned_sha`.
+pub(super) async fn enforce_merge_head_sha(
+    app: &PtApp,
+    route: &Route,
+    github_card: Option<&ap_core::github::GitHubCard>,
+    headers: &mut HeaderMap,
+    bytes: Bytes,
+) -> Result<Bytes, &'static str> {
+    let Some(card) = github_card else {
+        return Ok(bytes);
+    };
+    if card.action_class != "github.pull_request.merge" {
+        return Ok(bytes);
+    }
+    let Some(pinned_sha) = card.head_sha.as_deref().filter(|s| !s.is_empty()) else {
+        return Err("head_sha_unpinned");
+    };
+
+    let current_sha = super::github_enrich::fetch_current_head_sha(app, route, card)
+        .await
+        .ok_or("head_sha_unverified")?;
+    if current_sha != pinned_sha {
+        return Err("head_sha_mismatch");
+    }
+
+    if card.pull_request_id.is_some() {
+        // GraphQL mergePullRequest: bind `expectedHeadOid = pinned_sha` via variables form
+        // (never string concatenation) or refuse fail-closed if binding is impossible.
+        let bound = ap_core::github::bind_graphql_merge_expected_head_oid(&bytes, pinned_sha)?;
+        if bound != bytes.as_ref() {
+            headers.remove(header::CONTENT_LENGTH);
+        }
+        return Ok(Bytes::from(bound));
+    }
+
+    // REST merge PUT /repos/:owner/:repo/pulls/:num/merge: pin `sha` in forwarded JSON body.
+    let mut obj = if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        serde_json::Map::new()
+    } else {
+        match serde_json::from_slice::<serde_json::Value>(&bytes) {
+            Ok(serde_json::Value::Object(m)) => m,
+            _ => return Err("head_sha_body_invalid"),
+        }
+    };
+    if let Some(existing) = obj.get("sha").and_then(|v| v.as_str()) {
+        if existing != pinned_sha {
+            return Err("head_sha_mismatch");
+        }
+    }
+    obj.insert(
+        "sha".to_string(),
+        serde_json::Value::String(pinned_sha.to_string()),
+    );
+    let pinned_bytes = serde_json::to_vec(&serde_json::Value::Object(obj))
+        .map_err(|_| "head_sha_encode_failed")?;
+    headers.remove(header::CONTENT_LENGTH);
+    Ok(Bytes::from(pinned_bytes))
+}
+
+fn refuse_head_sha_mismatch(app: &PtApp, trail: &Trail) -> Response<Body> {
+    let mut resp = Response::new(Body::from(
+        r#"{"error":"head_sha_mismatch","message":"PR head SHA changed or could not be verified since approval card was rendered"}"#,
+    ));
+    *resp.status_mut() = http::StatusCode::CONFLICT;
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    trail.write_evidence(&app.audit, 409);
+    resp
 }

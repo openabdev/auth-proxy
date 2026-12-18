@@ -120,6 +120,7 @@ pub enum Decision {
     Approved {
         approver: String,
         confirm: ConfirmTx,
+        github_card: Option<Box<ap_core::github::GitHubCard>>,
     },
     Denied {
         approver: String,
@@ -253,6 +254,8 @@ pub(super) struct Entry {
     pub nonce: String,
     /// Per-hold bearer for the one-time view link (32 hex). Dies with the entry.
     pub view_token: String,
+    /// Informed approval card for GitHub routes, populated asynchronously after admission.
+    pub github_card: Option<ap_core::github::GitHubCard>,
 }
 
 impl fmt::Debug for Entry {
@@ -328,6 +331,8 @@ pub struct ViewContent {
     pub held_secs: u64,
     /// Seconds left before the hold ends, at the moment the view was taken.
     pub remaining_secs: u64,
+    /// Informed approval card for GitHub routes (`None` for Discord and non-GitHub routes).
+    pub github_card: Option<ap_core::github::GitHubCard>,
 }
 
 /// What the approval API may show about an entry. Credential header values are never in it.

@@ -81,6 +81,9 @@ pub struct PtApp {
     pub(crate) durable: Option<Arc<crate::durable::DurableSink>>,
     /// Source of "now" for the option B pilot expiry (design 4.5). Tests replace it.
     pub(crate) clock: Arc<dyn Clock + Send + Sync>,
+    /// Optional proxy-owned read-only credentials keyed by route name for dry-run PR enrichment.
+    /// Never populated from caller `Authorization` headers.
+    pub(crate) enrichment_tokens: std::collections::HashMap<String, http::HeaderValue>,
     #[cfg(any(test, feature = "matrix-upstream"))]
     pub(crate) pause: pause::Pause,
 }
@@ -146,6 +149,17 @@ impl PtApp {
         Arc::get_mut(app)
             .expect("the durable sink is set before the app is shared")
             .durable = Some(sink);
+    }
+
+    /// Install proxy-owned read-only credentials for dry-run PR enrichment, keyed by route name.
+    /// Called right after construction, while this is the only handle.
+    pub(crate) fn set_enrichment_tokens(
+        app: &mut Arc<PtApp>,
+        tokens: std::collections::HashMap<String, http::HeaderValue>,
+    ) {
+        Arc::get_mut(app)
+            .expect("enrichment tokens are set before the app is shared")
+            .enrichment_tokens = tokens;
     }
 
     /// One non-gating record of a held request. In `fail_closed` it goes to the durable file on
@@ -236,10 +250,34 @@ impl PtApp {
             view_base: None,
             durable: None,
             clock: Arc::new(SystemClock),
+            enrichment_tokens: std::collections::HashMap::new(),
             #[cfg(any(test, feature = "matrix-upstream"))]
             pause: pause::Pause::new(),
         })
     }
+}
+
+/// Read configured per-route `enrichment_token_file` secrets at startup.
+pub(crate) fn load_enrichment_tokens(
+    routes: &[ap_core::config::Route],
+) -> Result<std::collections::HashMap<String, http::HeaderValue>, String> {
+    let mut tokens = std::collections::HashMap::new();
+    for r in routes {
+        let Some(ref path) = r.enrichment_token_file else {
+            continue;
+        };
+        let secret = crate::notify::read_secret_file(std::path::Path::new(path))
+            .map_err(|e| format!("route {:?} enrichment_token_file: {e}", r.name))?;
+        let mut val = http::HeaderValue::from_str(&format!("Bearer {secret}")).map_err(|_| {
+            format!(
+                "route {:?} enrichment_token_file: invalid header value",
+                r.name
+            )
+        })?;
+        val.set_sensitive(true);
+        tokens.insert(r.name.clone(), val);
+    }
+    Ok(tokens)
 }
 
 /// Whether `snap` still holds this request: the route exists, still names the upstream (scheme,
@@ -949,14 +987,29 @@ pub async fn handle(app: Arc<PtApp>, req: Request<Body>) -> Result<Response<Body
     Ok(response)
 }
 
+/// Build a GitHub enrichment request with standard headers and the proxy-owned credential.
+fn enrichment_request(
+    client: &reqwest::Client,
+    method: reqwest::Method,
+    url: &str,
+    enrichment_auth: &http::HeaderValue,
+) -> reqwest::RequestBuilder {
+    client
+        .request(method, url)
+        .header(header::ACCEPT, "application/vnd.github+json")
+        .header(header::USER_AGENT, "openab-sentinel")
+        .header(header::AUTHORIZATION, enrichment_auth.clone())
+}
+
 /// Emit a dry-run `would_hold` audit event without blocking, delay-failing, or mutating the
 /// forwarded request.
 ///
 /// ## Enrichment credential scope (F4 Option A)
-/// Caller `Authorization` headers are NEVER used or forwarded for PR enrichment. When no
-/// proxy-owned read-only credential is configured, merge events degrade explicitly to
-/// `enrichment_status = "no_credential"` (or `"no_id"` when no PR identifier is present),
-/// and non-merge events record `"not_applicable"`.
+/// Caller `Authorization` headers are NEVER used or forwarded for PR enrichment. When a
+/// proxy-owned read-only credential is configured on the route (`enrichment_token_file`), a
+/// background task performs a read-only lookup against the exact configured route upstream
+/// (`forward::upstream_url`) within a 2s timeout. When no proxy credential is configured, merge
+/// events with a PR identifier degrade explicitly to `enrichment_status = "no_credential"`.
 fn emit_dry_run_would_hold(
     app: &Arc<PtApp>,
     route: &ap_core::config::Route,
@@ -969,14 +1022,7 @@ fn emit_dry_run_would_hold(
     let is_merge = classified.action_class == "github.pull_request.merge";
     let has_pr_id = classified.pull_request_id.is_some()
         || (classified.org_repo.is_some() && classified.pr_number.is_some());
-    let enrichment_status = if !is_merge {
-        "not_applicable"
-    } else if has_pr_id {
-        "no_credential"
-    } else {
-        "no_id"
-    };
-    let rec = ap_core::audit::WouldHoldRec {
+    let mut rec = ap_core::audit::WouldHoldRec {
         event: "would_hold",
         dry_run: true,
         would_be_decision: "hold",
@@ -984,13 +1030,291 @@ fn emit_dry_run_would_hold(
         route: Some(route.name.clone()),
         method: method.to_string(),
         path: rel.to_string(),
-        action_class: classified.action_class,
-        org_repo: classified.org_repo,
+        action_class: classified.action_class.clone(),
+        org_repo: classified.org_repo.clone(),
         pr_number: classified.pr_number,
         pr_title: None,
         pr_author: None,
         ci_state: None,
-        enrichment_status: Some(enrichment_status.to_string()),
+        enrichment_status: Some(if !is_merge {
+            "not_applicable".to_string()
+        } else if !has_pr_id {
+            "no_id".to_string()
+        } else {
+            "no_credential".to_string()
+        }),
     };
-    app.audit.write_would_hold(&rec);
+
+    if !is_merge || !has_pr_id {
+        app.audit.write_would_hold(&rec);
+        return;
+    }
+
+    let Some(enrichment_auth) = app.enrichment_tokens.get(&route.name).cloned() else {
+        app.audit.write_would_hold(&rec);
+        return;
+    };
+
+    // Case 1: GraphQL mergePullRequest with a `pullRequestId` node ID -> `node(id:)` lookup.
+    if let Some(pr_id) = classified.pull_request_id {
+        rec.enrichment_status = Some("lookup_failed".to_string());
+        let app_bg = Arc::clone(app);
+        let gql_url = forward::upstream_url(route, "/graphql");
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                let query = serde_json::json!({
+                    "query": "query($id: ID!) { node(id: $id) { ... on PullRequest { number title author { login } repository { nameWithOwner } commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } } } }",
+                    "variables": { "id": pr_id }
+                });
+                let req = enrichment_request(
+                    &app_bg.client,
+                    reqwest::Method::POST,
+                    &gql_url,
+                    &enrichment_auth,
+                )
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(query.to_string());
+                if let Ok(resp) = req.send().await {
+                    if resp.status().is_success() {
+                        if let Ok(bytes) = resp.bytes().await {
+                            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                                if let Some(node) = val.get("data").and_then(|d| d.get("node")) {
+                                    rec.org_repo = node
+                                        .get("repository")
+                                        .and_then(|r| r.get("nameWithOwner"))
+                                        .and_then(|v| v.as_str())
+                                        .map(str::to_string);
+                                    rec.pr_number = node.get("number").and_then(|v| v.as_u64());
+                                    rec.pr_title = node
+                                        .get("title")
+                                        .and_then(|v| v.as_str())
+                                        .map(str::to_string);
+                                    rec.pr_author = node
+                                        .get("author")
+                                        .and_then(|a| a.get("login"))
+                                        .and_then(|v| v.as_str())
+                                        .map(str::to_string);
+                                    let rollup_state = node
+                                        .get("commits")
+                                        .and_then(|c| c.get("nodes"))
+                                        .and_then(|n| n.get(0))
+                                        .and_then(|n| n.get("commit"))
+                                        .and_then(|c| c.get("statusCheckRollup"))
+                                        .and_then(|s| s.get("state"))
+                                        .and_then(|v| v.as_str());
+                                    rec.ci_state = Some(
+                                        ap_core::github::CiState::from_graphql_rollup(rollup_state),
+                                    );
+                                    if rec.org_repo.is_some() || rec.pr_title.is_some() {
+                                        rec.enrichment_status = Some(
+                                            if matches!(
+                                                rec.ci_state,
+                                                Some(ap_core::github::CiState::None) | None
+                                            ) {
+                                                "partial".to_string()
+                                            } else {
+                                                "resolved".to_string()
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+            .await;
+            app_bg.audit.write_would_hold(&rec);
+        });
+        return;
+    }
+
+    // Case 2: REST PR with `org_repo` and `pr_number`.
+    let (Some(org_repo), Some(pr_number)) = (classified.org_repo, classified.pr_number) else {
+        app.audit.write_would_hold(&rec);
+        return;
+    };
+
+    rec.enrichment_status = Some("lookup_failed".to_string());
+    let app_bg = Arc::clone(app);
+    let pr_url = forward::upstream_url(route, &format!("/repos/{org_repo}/pulls/{pr_number}"));
+    let route_clone = route.clone();
+
+    tokio::spawn(async move {
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            let req = enrichment_request(
+                &app_bg.client,
+                reqwest::Method::GET,
+                &pr_url,
+                &enrichment_auth,
+            );
+            if let Ok(resp) = req.send().await {
+                if resp.status().is_success() {
+                    if let Ok(pr_bytes) = resp.bytes().await {
+                        if let Ok(pr_json) = serde_json::from_slice::<serde_json::Value>(&pr_bytes)
+                        {
+                            rec.pr_title = pr_json
+                                .get("title")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string);
+                            rec.pr_author = pr_json
+                                .get("user")
+                                .and_then(|u| u.get("login"))
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string);
+                            if let Some(sha) = pr_json
+                                .get("head")
+                                .and_then(|h| h.get("sha"))
+                                .and_then(|v| v.as_str())
+                            {
+                                let status_url = forward::upstream_url(
+                                    &route_clone,
+                                    &format!("/repos/{org_repo}/commits/{sha}/status"),
+                                );
+                                let sreq = enrichment_request(
+                                    &app_bg.client,
+                                    reqwest::Method::GET,
+                                    &status_url,
+                                    &enrichment_auth,
+                                );
+                                let status_json = match sreq.send().await {
+                                    Ok(sresp) if sresp.status().is_success() => sresp
+                                        .bytes()
+                                        .await
+                                        .ok()
+                                        .and_then(|b| serde_json::from_slice(&b).ok()),
+                                    _ => None,
+                                };
+
+                                let mut next_url = Some(forward::upstream_url(
+                                    &route_clone,
+                                    &format!(
+                                        "/repos/{org_repo}/commits/{sha}/check-runs?per_page=100"
+                                    ),
+                                ));
+                                let mut all_runs: Vec<serde_json::Value> = Vec::new();
+                                let mut cr_ok = true;
+                                let mut truncated = false;
+                                let mut expected_total: Option<usize> = None;
+                                const MAX_CHECK_RUN_PAGES: usize = 10;
+
+                                for page_idx in 0..MAX_CHECK_RUN_PAGES {
+                                    let Some(url) = next_url.take() else {
+                                        break;
+                                    };
+                                    let creq = enrichment_request(
+                                        &app_bg.client,
+                                        reqwest::Method::GET,
+                                        &url,
+                                        &enrichment_auth,
+                                    );
+                                    let Ok(cresp) = creq.send().await else {
+                                        cr_ok = false;
+                                        truncated = true;
+                                        break;
+                                    };
+                                    if !cresp.status().is_success() {
+                                        cr_ok = false;
+                                        truncated = true;
+                                        break;
+                                    }
+                                    let link_next = cresp
+                                        .headers()
+                                        .get(header::LINK)
+                                        .and_then(|v| v.to_str().ok())
+                                        .and_then(ap_core::github::CiState::parse_next_link);
+                                    let Ok(cbytes) = cresp.bytes().await else {
+                                        cr_ok = false;
+                                        truncated = true;
+                                        break;
+                                    };
+                                    let Ok(cjson) =
+                                        serde_json::from_slice::<serde_json::Value>(&cbytes)
+                                    else {
+                                        cr_ok = false;
+                                        truncated = true;
+                                        break;
+                                    };
+                                    if let Some(tc) =
+                                        cjson.get("total_count").and_then(|v| v.as_u64())
+                                    {
+                                        expected_total = Some(tc as usize);
+                                    }
+                                    if let Some(runs) =
+                                        cjson.get("check_runs").and_then(|r| r.as_array())
+                                    {
+                                        all_runs.extend(runs.iter().cloned());
+                                    } else {
+                                        cr_ok = false;
+                                        truncated = true;
+                                        break;
+                                    }
+                                    if let Some(raw_next) = link_next {
+                                        if page_idx + 1 >= MAX_CHECK_RUN_PAGES {
+                                            truncated = true;
+                                            break;
+                                        }
+                                        if let Some(resolved) =
+                                            resolve_next_check_runs_url(&route_clone, &raw_next)
+                                        {
+                                            next_url = Some(resolved);
+                                        } else {
+                                            truncated = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if expected_total.is_some_and(|tc| tc > all_runs.len()) {
+                                    truncated = true;
+                                }
+
+                                rec.ci_state =
+                                    Some(ap_core::github::CiState::from_rest_checks_paginated(
+                                        status_json.as_ref(),
+                                        if cr_ok { Some(&all_runs) } else { None },
+                                        truncated,
+                                    ));
+                            }
+                            if rec.pr_title.is_some() || rec.pr_author.is_some() {
+                                rec.enrichment_status = Some(
+                                    if matches!(
+                                        rec.ci_state,
+                                        Some(ap_core::github::CiState::None) | None
+                                    ) {
+                                        "partial".to_string()
+                                    } else {
+                                        "resolved".to_string()
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+        app_bg.audit.write_would_hold(&rec);
+    });
+}
+
+/// Resolve a pagination `Link: rel="next"` URL only if it is relative or matches the configured
+/// route upstream's exact origin (scheme, case-insensitive host, and effective port via
+/// `port_or_known_default`), preventing `Authorization` leakage to foreign hosts or ports.
+fn resolve_next_check_runs_url(route: &ap_core::config::Route, raw_next: &str) -> Option<String> {
+    if raw_next.starts_with('/') {
+        return Some(forward::upstream_url(route, raw_next));
+    }
+    let base_url = reqwest::Url::parse(&forward::upstream_url(route, "")).ok()?;
+    let next_url = reqwest::Url::parse(raw_next).ok()?;
+    if next_url.scheme().eq_ignore_ascii_case(base_url.scheme())
+        && next_url
+            .host_str()
+            .zip(base_url.host_str())
+            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+        && next_url.port_or_known_default() == base_url.port_or_known_default()
+    {
+        Some(next_url.to_string())
+    } else {
+        None
+    }
 }

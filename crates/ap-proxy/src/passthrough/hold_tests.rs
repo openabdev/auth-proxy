@@ -149,8 +149,153 @@ async fn serve(
             .iter()
             .map(|(n, v)| (n.as_str().to_string(), v.as_bytes().to_vec()))
             .collect(),
-        body,
+        body: body.clone(),
     });
+    if parts.method == hyper::Method::POST
+        && parts.uri.path() == "/graphql"
+        && body.windows(13).any(|w| w == b"PR_enrich_123")
+        && body.windows(4).any(|w| w == b"node")
+    {
+        return Ok(hyper::Response::builder()
+            .status(200)
+            .header("content-type", "application/json")
+            .body(full(
+                r#"{"data":{"node":{"number":42,"title":"GraphQL Merge PR","author":{"login":"pahud"},"repository":{"nameWithOwner":"enrich-org/enrich-repo"},"commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"SUCCESS"}}}]}}}}"#,
+            ))
+            .unwrap());
+    }
+    if parts.method == hyper::Method::GET
+        && (parts.uri.path().starts_with("/repos/pag-fail/")
+            || parts.uri.path().starts_with("/repos/pag-pend/")
+            || parts.uri.path().starts_with("/repos/pag-trunc/"))
+    {
+        let p = parts.uri.path();
+        let q = parts.uri.query().unwrap_or("");
+        if p.ends_with("/pulls/7") {
+            return Ok(hyper::Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .body(full(
+                    r#"{"title":"Paginated PR","user":{"login":"pahud"},"head":{"sha":"sha1"}}"#,
+                ))
+                .unwrap());
+        }
+        if p.ends_with("/commits/sha1/status") {
+            return Ok(hyper::Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .body(full(r#"{"state":"success","total_count":1}"#))
+                .unwrap());
+        }
+        if p.ends_with("/commits/sha1/check-runs") {
+            if q.contains("page=2") {
+                if p.starts_with("/repos/pag-trunc/") {
+                    return Ok(hyper::Response::builder()
+                        .status(500)
+                        .body(full("upstream error"))
+                        .unwrap());
+                }
+                let run = if p.starts_with("/repos/pag-fail/") {
+                    r#"{"check_runs":[{"status":"completed","conclusion":"failure"}],"total_count":31}"#
+                } else {
+                    r#"{"check_runs":[{"status":"in_progress","conclusion":null}],"total_count":31}"#
+                };
+                return Ok(hyper::Response::builder()
+                    .status(200)
+                    .header("content-type", "application/json")
+                    .body(full(run))
+                    .unwrap());
+            }
+            let green_runs: Vec<&str> =
+                vec![r#"{"status":"completed","conclusion":"success"}"#; 30];
+            let body_json = format!(
+                r#"{{"total_count":31,"check_runs":[{}]}}"#,
+                green_runs.join(",")
+            );
+            let next_link = format!("<{p}?per_page=30&page=2>; rel=\"next\"");
+            return Ok(hyper::Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .header("link", next_link)
+                .body(
+                    Full::new(Bytes::from(body_json))
+                        .map_err(|never: Infallible| match never {})
+                        .boxed_unsync(),
+                )
+                .unwrap());
+        }
+    }
+    if parts.method == hyper::Method::GET
+        && parts.uri.path() == "/repos/enrich-fail/enrich-repo/pulls/7"
+    {
+        return Ok(hyper::Response::builder()
+            .status(403)
+            .header("content-type", "application/json")
+            .body(full(
+                r#"{"message":"Resource not accessible by personal access token"}"#,
+            ))
+            .unwrap());
+    }
+    if parts.method == hyper::Method::GET
+        && parts.uri.path() == "/repos/enrich-partial/enrich-repo/pulls/7"
+    {
+        return Ok(hyper::Response::builder()
+            .status(200)
+            .header("content-type", "application/json")
+            .body(full(
+                r#"{"title":"Partial PR","user":{"login":"pahud"},"head":{"sha":"partialsha"}}"#,
+            ))
+            .unwrap());
+    }
+    if parts.method == hyper::Method::GET
+        && parts.uri.path() == "/repos/enrich-partial/enrich-repo/commits/partialsha/status"
+    {
+        return Ok(hyper::Response::builder()
+            .status(200)
+            .header("content-type", "application/json")
+            .body(full(r#"{"state":"pending","total_count":0}"#))
+            .unwrap());
+    }
+    if parts.method == hyper::Method::GET
+        && parts.uri.path() == "/repos/enrich-partial/enrich-repo/commits/partialsha/check-runs"
+    {
+        return Ok(hyper::Response::builder()
+            .status(200)
+            .header("content-type", "application/json")
+            .body(full(r#"{"check_runs":[],"total_count":0}"#))
+            .unwrap());
+    }
+    if parts.method == hyper::Method::GET
+        && parts.uri.path() == "/repos/enrich-org/enrich-repo/pulls/7"
+    {
+        return Ok(hyper::Response::builder()
+            .status(200)
+            .header("content-type", "application/json")
+            .body(full(
+                r#"{"title":"Ship Phase 2","user":{"login":"pahud"},"head":{"sha":"abc123"}}"#,
+            ))
+            .unwrap());
+    }
+    if parts.method == hyper::Method::GET
+        && parts.uri.path() == "/repos/enrich-org/enrich-repo/commits/abc123/status"
+    {
+        return Ok(hyper::Response::builder()
+            .status(200)
+            .header("content-type", "application/json")
+            .body(full(r#"{"state":"success","total_count":1}"#))
+            .unwrap());
+    }
+    if parts.method == hyper::Method::GET
+        && parts.uri.path() == "/repos/enrich-org/enrich-repo/commits/abc123/check-runs"
+    {
+        return Ok(hyper::Response::builder()
+            .status(200)
+            .header("content-type", "application/json")
+            .body(full(
+                r#"{"check_runs":[{"status":"completed","conclusion":"success"}]}"#,
+            ))
+            .unwrap());
+    }
     match tail.as_str() {
         "teapot" => Ok(hyper::Response::builder()
             .status(418)
@@ -412,6 +557,8 @@ path_patterns = ["/hold/*"]
         let policy = s.path().join("policy.toml");
         std::fs::write(&policy, &text).unwrap();
         let cfg = ap_core::config::load(&text).expect("valid policy");
+        let enrichment_tokens =
+            super::load_enrichment_tokens(&cfg.routes).expect("valid enrichment tokens");
         let (sink, audit) = match o.sink {
             Some(sw) => (AuditSink::new(Box::new(sw.clone())), sw.buf),
             None => buffer_sink(),
@@ -426,6 +573,9 @@ path_patterns = ["/hold/*"]
             client,
             o.limits,
         );
+        if !enrichment_tokens.is_empty() {
+            PtApp::set_enrichment_tokens(&mut app, enrichment_tokens);
+        }
         if let Some(d) = o.durable {
             PtApp::set_durable(&mut app, d);
         }
@@ -3633,5 +3783,241 @@ graphql_mutations = ["mergePullRequest"]
         assert_eq!(p.status.as_u16(), 200);
         let audit_text = String::from_utf8_lossy(&f.audit.lock().unwrap()).into_owned();
         assert!(!audit_text.contains("\"would_hold\""));
+    }
+
+    async fn setup_dry_run_with_token(token: &str) -> (Mock, Ht, Scratch) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = Scratch::new("enrichment_tok");
+        let tok_path = dir.path().join("github-readonly-token");
+        std::fs::write(&tok_path, format!("{token}\n")).unwrap();
+        std::fs::set_permissions(&tok_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let mock = Mock::start().await;
+        let opts = Opts {
+            tail: DRY_RUN_TAIL.to_string(),
+            route_extra: format!(
+                "dry_run = true\nenrichment_token_file = \"{}\"\n",
+                tok_path.display()
+            ),
+            ..Opts::default()
+        };
+        let f = Ht::with("phase2_dry_run_cred", &mock.up, opts).await;
+        (mock, f, dir)
+    }
+
+    fn auth_header(rec: &Recorded) -> Option<&str> {
+        rec.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+            .and_then(|(_, v)| std::str::from_utf8(v).ok())
+    }
+
+    #[tokio::test]
+    async fn dry_run_rest_enrichment_uses_proxy_credential_and_never_caller_auth() {
+        let proxy_tok = "ghp_proxy_readonly_94";
+        let caller_tok = "ghp_caller_secret_never_used";
+        let (mock, f, _dir) = setup_dry_run_with_token(proxy_tok).await;
+
+        let mut req = f
+            .builder(
+                &f.key,
+                "PUT",
+                "/discord/repos/enrich-org/enrich-repo/pulls/7/merge",
+            )
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"commit_title":"Merge PR #7"}"#))
+            .unwrap();
+        req.headers_mut().insert(
+            "authorization",
+            format!("Bearer {caller_tok}").parse().unwrap(),
+        );
+        let (p, _) = f.send(req).await.unwrap();
+        assert_eq!(p.status.as_u16(), 200);
+        assert_eq!(f.held_ids().len(), 0);
+
+        let events = wait_for_would_hold_lines(&f, 1).await;
+        let ev = &events[0];
+        assert_eq!(ev["enrichment_status"], "resolved");
+        assert_eq!(ev["org_repo"], "enrich-org/enrich-repo");
+        assert_eq!(ev["pr_number"], 7);
+        assert_eq!(ev["pr_title"], "Ship Phase 2");
+        assert_eq!(ev["pr_author"], "pahud");
+        assert_eq!(ev["ci_state"], "success");
+
+        // Verify background GETs used ONLY the proxy-owned credential, never the caller token.
+        let recorded = mock.recorded();
+        let gets: Vec<&Recorded> = recorded.iter().filter(|r| r.method == "GET").collect();
+        assert_eq!(gets.len(), 3);
+        for g in gets {
+            assert_eq!(auth_header(g), Some("Bearer ghp_proxy_readonly_94"));
+        }
+
+        // Neither caller nor proxy token ever reaches the audit log.
+        let audit_text = String::from_utf8_lossy(&f.audit.lock().unwrap()).into_owned();
+        assert!(!audit_text.contains(caller_tok));
+        assert!(!audit_text.contains(proxy_tok));
+    }
+
+    #[tokio::test]
+    async fn dry_run_graphql_enrichment_uses_proxy_credential_and_never_caller_auth() {
+        let proxy_tok = "ghp_proxy_gql_readonly_94";
+        let caller_tok = "ghp_caller_gql_secret";
+        let (mock, f, _dir) = setup_dry_run_with_token(proxy_tok).await;
+
+        let mut req = f
+            .builder(&f.key, "POST", "/discord/graphql")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"operationName":"Merge","query":"mutation Merge { mergePullRequest(input: {pullRequestId: \"PR_enrich_123\"}) { clientMutationId } }"}"#,
+            ))
+            .unwrap();
+        req.headers_mut().insert(
+            "authorization",
+            format!("Bearer {caller_tok}").parse().unwrap(),
+        );
+        let (p, _) = f.send(req).await.unwrap();
+        assert_eq!(p.status.as_u16(), 200);
+
+        let events = wait_for_would_hold_lines(&f, 1).await;
+        let ev = &events[0];
+        assert_eq!(ev["enrichment_status"], "resolved");
+        assert_eq!(ev["org_repo"], "enrich-org/enrich-repo");
+        assert_eq!(ev["pr_number"], 42);
+        assert_eq!(ev["pr_title"], "GraphQL Merge PR");
+        assert_eq!(ev["pr_author"], "pahud");
+        assert_eq!(ev["ci_state"], "success");
+
+        let recorded = mock.recorded();
+        let node_req = recorded
+            .iter()
+            .find(|r| {
+                r.method == "POST" && r.uri == "/graphql" && r.body.windows(4).any(|w| w == b"node")
+            })
+            .expect("GraphQL node(id:) enrichment request");
+        assert_eq!(
+            auth_header(node_req),
+            Some("Bearer ghp_proxy_gql_readonly_94")
+        );
+
+        let audit_text = String::from_utf8_lossy(&f.audit.lock().unwrap()).into_owned();
+        assert!(!audit_text.contains(caller_tok));
+        assert!(!audit_text.contains(proxy_tok));
+    }
+
+    #[tokio::test]
+    async fn dry_run_rest_enrichment_pagination_and_truncation() {
+        let (_mock, f, _dir) = setup_dry_run_with_token("ghp_proxy_pag_94").await;
+
+        for (idx, (org, expected_ci)) in [
+            ("pag-fail", "failure"),
+            ("pag-pend", "pending"),
+            ("pag-trunc", "pending"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let req = f
+                .builder(
+                    &f.key,
+                    "PUT",
+                    &format!("/discord/repos/{org}/enrich-repo/pulls/7/merge"),
+                )
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{}"#))
+                .unwrap();
+            let (p, _) = f.send(req).await.unwrap();
+            assert_eq!(p.status.as_u16(), 200);
+
+            let events = wait_for_would_hold_lines(&f, idx + 1).await;
+            let ev = events
+                .iter()
+                .find(|e| e["org_repo"].as_str() == Some(&format!("{org}/enrich-repo")))
+                .expect("paginated would_hold event");
+            assert_eq!(ev["enrichment_status"], "resolved");
+            assert_eq!(ev["ci_state"], expected_ci);
+        }
+    }
+
+    #[tokio::test]
+    async fn dry_run_enrichment_lookup_failed_and_partial() {
+        let (_mock, f, _dir) = setup_dry_run_with_token("ghp_proxy_edge_94").await;
+
+        // 1. Upstream 403 -> lookup_failed
+        let req_fail = f
+            .builder(
+                &f.key,
+                "PUT",
+                "/discord/repos/enrich-fail/enrich-repo/pulls/7/merge",
+            )
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{}"#))
+            .unwrap();
+        let (p, _) = f.send(req_fail).await.unwrap();
+        assert_eq!(p.status.as_u16(), 200);
+
+        // 2. PR metadata present, no CI -> partial
+        let req_partial = f
+            .builder(
+                &f.key,
+                "PUT",
+                "/discord/repos/enrich-partial/enrich-repo/pulls/7/merge",
+            )
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{}"#))
+            .unwrap();
+        let (p, _) = f.send(req_partial).await.unwrap();
+        assert_eq!(p.status.as_u16(), 200);
+
+        let events = wait_for_would_hold_lines(&f, 2).await;
+        let fail_ev = events
+            .iter()
+            .find(|e| e["org_repo"] == "enrich-fail/enrich-repo")
+            .expect("lookup_failed event");
+        assert_eq!(fail_ev["enrichment_status"], "lookup_failed");
+        assert!(fail_ev["pr_title"].is_null());
+
+        let partial_ev = events
+            .iter()
+            .find(|e| e["org_repo"] == "enrich-partial/enrich-repo")
+            .expect("partial event");
+        assert_eq!(partial_ev["enrichment_status"], "partial");
+        assert_eq!(partial_ev["pr_title"], "Partial PR");
+        assert_eq!(partial_ev["pr_author"], "pahud");
+        assert_eq!(partial_ev["ci_state"], "none");
+    }
+
+    #[test]
+    fn load_enrichment_tokens_rejects_permissive_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = Scratch::new("enrichment_bad_perms");
+        let tok_path = dir.path().join("bad-perms-token");
+        std::fs::write(&tok_path, "ghp_secret\n").unwrap();
+        std::fs::set_permissions(&tok_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let text = format!(
+            r#"
+version = 1
+[listen]
+proxy = "127.0.0.1:8443"
+[limits]
+max_body_bytes = 1024
+[passthrough]
+public_authority = "gate.example.test"
+[[identity]]
+name = "a"
+caller_key_sha256 = "{}"
+[[route]]
+name = "github"
+host = "api.github.com"
+mode = "passthrough"
+dry_run = true
+enrichment_token_file = "{}"
+"#,
+            "0".repeat(64),
+            tok_path.display()
+        );
+        let cfg = ap_core::config::load(&text).unwrap();
+        let err = super::load_enrichment_tokens(&cfg.routes).unwrap_err();
+        assert!(err.contains("enrichment_token_file"), "got: {err}");
     }
 }

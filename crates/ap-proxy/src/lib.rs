@@ -382,6 +382,13 @@ a passthrough-only config has no per-UID rules"
     let approval_cfg = cfg.approval.clone();
     let notify_cfg = cfg.notify.clone();
     let buttons_on = notify_cfg.as_ref().is_some_and(|n| n.buttons);
+    let enrichment_tokens = match passthrough::load_enrichment_tokens(&cfg.routes) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("auth-proxy: {e}");
+            return 2;
+        }
+    };
     // A panic line carries the source location only, never the payload, which could hold a
     // header value.
     std::panic::set_hook(Box::new(|info| match info.location() {
@@ -398,6 +405,9 @@ a passthrough-only config has no per-UID rules"
     );
     if let Some(d) = durable {
         passthrough::PtApp::set_durable(&mut app, d);
+    }
+    if !enrichment_tokens.is_empty() {
+        passthrough::PtApp::set_enrichment_tokens(&mut app, enrichment_tokens);
     }
     // Buttons mode polls Telegram for the owner's presses. The poller is built here and its task
     // starts below, once the app is shared. Config validation has already required the owner id

@@ -23,6 +23,47 @@ pub const TEXT: &str = "A gated request is waiting for approval.";
 /// The Bot API root. Production always uses this; tests point the notifier at a loopback mock.
 pub const TELEGRAM_API: &str = "https://api.telegram.org";
 
+/// Telegram Bot API `sendMessage` text limit (UTF-16 code units; also caps `chars().count() <= 4096`).
+pub const MAX_TELEGRAM_TEXT_LEN: usize = 4096;
+
+/// Truncation marker aligned with the approval page and GitHub card convention.
+const TRUNCATION_MARKER: &str = "… [truncated]";
+
+fn take_utf16_budget(s: &str, max_units: usize) -> &str {
+    let mut used = 0usize;
+    let mut end = 0usize;
+    for (idx, ch) in s.char_indices() {
+        let units = ch.len_utf16();
+        if used + units > max_units {
+            break;
+        }
+        used += units;
+        end = idx + ch.len_utf8();
+    }
+    &s[..end]
+}
+
+fn format_telegram_text(text: &str, action: &str, request_id: &str, approval_url: &str) -> String {
+    let suffix = format!("\nRequest: {request_id}\n{approval_url}");
+    let prefix = format!("{text}\n{action}");
+    let full = format!("{prefix}{suffix}");
+    if full.encode_utf16().count() <= MAX_TELEGRAM_TEXT_LEN {
+        return full;
+    }
+
+    let marker_units = TRUNCATION_MARKER.encode_utf16().count();
+    let suffix_units = suffix.encode_utf16().count();
+    if marker_units + suffix_units <= MAX_TELEGRAM_TEXT_LEN {
+        let budget = MAX_TELEGRAM_TEXT_LEN - marker_units - suffix_units;
+        let head = take_utf16_budget(&prefix, budget);
+        return format!("{head}{TRUNCATION_MARKER}{suffix}");
+    }
+
+    let budget = MAX_TELEGRAM_TEXT_LEN.saturating_sub(marker_units);
+    let head = take_utf16_budget(&full, budget);
+    format!("{head}{TRUNCATION_MARKER}")
+}
+
 /// Per attempt: connect and whole request each get this long.
 const SEND_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -246,7 +287,7 @@ impl Notifier for TelegramNotifier {
         let action = format!("{} {} {path}", summary.method, summary.host);
         let mut body = serde_json::json!({
             "chat_id": self.chat_id,
-            "text": format!("{text}\n{action}\nRequest: {request_id}\n{approval_url}"),
+            "text": format_telegram_text(text, &action, request_id, approval_url),
             "link_preview_options": { "is_disabled": true },
         });
         if let Some(b) = buttons {

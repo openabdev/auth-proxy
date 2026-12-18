@@ -700,13 +700,13 @@ pub(super) async fn run(r: Request<'_>) -> Result<Response<Body>, ConnAbort> {
             .await
             {
                 Ok(b) => b,
-                Err(_reason) => {
+                Err(reason) => {
                     confirm.send(Confirm::ConnectFailed);
                     guard.phase = Phase::Done;
                     guard.write(
                         "head_sha_mismatch",
                         Some(&approver),
-                        Some("head_sha_mismatch"),
+                        Some(reason),
                         Some(409),
                     );
                     return Ok(refuse_head_sha_mismatch(&app, &trail));
@@ -934,7 +934,7 @@ pub(super) async fn enforce_merge_head_sha(
         return Ok(bytes);
     }
     let Some(pinned_sha) = card.head_sha.as_deref().filter(|s| !s.is_empty()) else {
-        return Ok(bytes);
+        return Err("head_sha_unpinned");
     };
 
     let current_sha = super::github_enrich::fetch_current_head_sha(app, route, card)
@@ -945,23 +945,13 @@ pub(super) async fn enforce_merge_head_sha(
     }
 
     if card.pull_request_id.is_some() {
-        // GraphQL mergePullRequest: reject mismatched expectedHeadOid if caller supplied one.
-        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-            let supplied = val
-                .get("variables")
-                .and_then(|v| v.get("input"))
-                .and_then(|i| i.get("expectedHeadOid"))
-                .and_then(|s| s.as_str())
-                .or_else(|| {
-                    val.get("variables")
-                        .and_then(|v| v.get("expectedHeadOid"))
-                        .and_then(|s| s.as_str())
-                });
-            if supplied.is_some_and(|s| s != pinned_sha) {
-                return Err("head_sha_mismatch");
-            }
+        // GraphQL mergePullRequest: bind `expectedHeadOid = pinned_sha` via variables form
+        // (never string concatenation) or refuse fail-closed if binding is impossible.
+        let bound = ap_core::github::bind_graphql_merge_expected_head_oid(&bytes, pinned_sha)?;
+        if bound != bytes.as_ref() {
+            headers.remove(header::CONTENT_LENGTH);
         }
-        return Ok(bytes);
+        return Ok(Bytes::from(bound));
     }
 
     // REST merge PUT /repos/:owner/:repo/pulls/:num/merge: pin `sha` in forwarded JSON body.

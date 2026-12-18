@@ -169,6 +169,207 @@ fn extract_pull_request_id<'a>(
     }
 }
 
+const SENTINEL_OID_VAR: &str = "__ap_expected_head_oid";
+
+/// Bind `expectedHeadOid = pinned_sha` into a GraphQL `mergePullRequest` JSON request body using
+/// variables form (never string concatenation of `pinned_sha` into the query document).
+///
+/// Returns `Err` (fail-closed) when:
+/// - the JSON body or GraphQL document cannot be parsed,
+/// - `variables` is present and not a JSON object (or null),
+/// - the active operation cannot be unambiguously selected or is not a mutation,
+/// - there is not exactly one direct `mergePullRequest` field with an `input` argument,
+/// - the caller supplied a conflicting or non-string `expectedHeadOid`,
+/// - or `pinned_sha` cannot be safely bound.
+pub fn bind_graphql_merge_expected_head_oid(
+    bytes: &[u8],
+    pinned_sha: &str,
+) -> Result<Vec<u8>, &'static str> {
+    use graphql_parser::query::{Type, VariableDefinition};
+
+    if pinned_sha.is_empty() {
+        return Err("head_sha_unpinned");
+    }
+
+    let mut root: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|_| "head_sha_body_invalid")?;
+    let root_obj = root.as_object_mut().ok_or("head_sha_body_invalid")?;
+    let op_name = match root_obj.get("operationName") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => Some(s.clone()),
+        Some(_) => return Err("head_sha_body_invalid"),
+    };
+    let query_str = root_obj
+        .get("query")
+        .and_then(|v| v.as_str())
+        .ok_or("head_sha_body_invalid")?
+        .to_string();
+
+    // Ensure `variables` is either absent/null or a JSON object.
+    match root_obj.get("variables") {
+        None | Some(serde_json::Value::Null) => {
+            root_obj.insert(
+                "variables".to_string(),
+                serde_json::Value::Object(serde_json::Map::new()),
+            );
+        }
+        Some(serde_json::Value::Object(_)) => {}
+        Some(_) => return Err("head_sha_body_invalid"),
+    }
+
+    let mut doc = parse_query::<String>(&query_str).map_err(|_| "head_sha_body_invalid")?;
+
+    // Find the single active mutation index.
+    let mut op_indices = Vec::new();
+    for (idx, def) in doc.definitions.iter().enumerate() {
+        if let Definition::Operation(op) = def {
+            op_indices.push((idx, op));
+        }
+    }
+    if op_indices.is_empty() {
+        return Err("head_sha_body_invalid");
+    }
+    let target_idx = if op_indices.len() == 1 {
+        let (idx, op) = op_indices[0];
+        if let Some(requested) = op_name.as_deref() {
+            if let Some(actual) = operation_name_of_owned(op) {
+                if actual != requested {
+                    return Err("head_sha_body_invalid");
+                }
+            }
+        }
+        idx
+    } else {
+        let requested = op_name.as_deref().ok_or("head_sha_body_invalid")?;
+        let mut matched = op_indices
+            .into_iter()
+            .filter(|(_, o)| operation_name_of_owned(o) == Some(requested));
+        let (first_idx, _) = matched.next().ok_or("head_sha_body_invalid")?;
+        if matched.next().is_some() {
+            return Err("head_sha_body_invalid");
+        }
+        first_idx
+    };
+
+    let vars = root_obj
+        .get_mut("variables")
+        .and_then(|v| v.as_object_mut())
+        .ok_or("head_sha_body_invalid")?;
+
+    let mut query_modified = false;
+
+    let Definition::Operation(OperationDefinition::Mutation(m)) = &mut doc.definitions[target_idx]
+    else {
+        return Err("head_sha_body_invalid");
+    };
+
+    // Refuse if a mergePullRequest could be hidden in a fragment spread or appears multiple times.
+    let mut merge_field_indices = Vec::new();
+    for (i, sel) in m.selection_set.items.iter().enumerate() {
+        match sel {
+            Selection::Field(f) if f.name == "mergePullRequest" => merge_field_indices.push(i),
+            Selection::FragmentSpread(_) | Selection::InlineFragment(_) => {
+                return Err("head_sha_bind_unsupported");
+            }
+            Selection::Field(_) => {}
+        }
+    }
+    if merge_field_indices.len() != 1 {
+        return Err("head_sha_bind_unsupported");
+    }
+
+    let Selection::Field(field) = &mut m.selection_set.items[merge_field_indices[0]] else {
+        return Err("head_sha_bind_unsupported");
+    };
+    let (_, input_val) = field
+        .arguments
+        .iter_mut()
+        .find(|(k, _)| k == "input")
+        .ok_or("head_sha_bind_unsupported")?;
+
+    match input_val {
+        GqlValue::Variable(var_name) => {
+            let input_obj = vars
+                .get_mut(var_name)
+                .and_then(|v| v.as_object_mut())
+                .ok_or("head_sha_body_invalid")?;
+            if let Some(existing) = input_obj.get("expectedHeadOid") {
+                if existing.as_str() != Some(pinned_sha) {
+                    return Err("head_sha_mismatch");
+                }
+            }
+            input_obj.insert(
+                "expectedHeadOid".to_string(),
+                serde_json::Value::String(pinned_sha.to_string()),
+            );
+        }
+        GqlValue::Object(map) => match map.get("expectedHeadOid") {
+            Some(GqlValue::String(existing)) => {
+                if existing != pinned_sha {
+                    return Err("head_sha_mismatch");
+                }
+                return Ok(bytes.to_vec());
+            }
+            Some(GqlValue::Variable(oid_var)) => {
+                if let Some(existing) = vars.get(oid_var) {
+                    if existing.as_str() != Some(pinned_sha) {
+                        return Err("head_sha_mismatch");
+                    }
+                }
+                vars.insert(
+                    oid_var.clone(),
+                    serde_json::Value::String(pinned_sha.to_string()),
+                );
+            }
+            Some(_) => return Err("head_sha_mismatch"),
+            None => {
+                if m.variable_definitions
+                    .iter()
+                    .any(|vd| vd.name == SENTINEL_OID_VAR)
+                    || vars.contains_key(SENTINEL_OID_VAR)
+                {
+                    return Err("head_sha_bind_unsupported");
+                }
+                m.variable_definitions.push(VariableDefinition {
+                    position: Default::default(),
+                    name: SENTINEL_OID_VAR.to_string(),
+                    var_type: Type::NonNullType(Box::new(Type::NamedType(
+                        "GitObjectID".to_string(),
+                    ))),
+                    default_value: None,
+                });
+                map.insert(
+                    "expectedHeadOid".to_string(),
+                    GqlValue::Variable(SENTINEL_OID_VAR.to_string()),
+                );
+                vars.insert(
+                    SENTINEL_OID_VAR.to_string(),
+                    serde_json::Value::String(pinned_sha.to_string()),
+                );
+                query_modified = true;
+            }
+        },
+        _ => return Err("head_sha_bind_unsupported"),
+    }
+
+    if query_modified {
+        root_obj.insert(
+            "query".to_string(),
+            serde_json::Value::String(doc.to_string()),
+        );
+    }
+    serde_json::to_vec(&root).map_err(|_| "head_sha_encode_failed")
+}
+
+fn operation_name_of_owned<'a>(op: &'a OperationDefinition<'_, String>) -> Option<&'a str> {
+    match op {
+        OperationDefinition::Query(q) => q.name.as_deref(),
+        OperationDefinition::Mutation(m) => m.name.as_deref(),
+        OperationDefinition::Subscription(s) => s.name.as_deref(),
+        OperationDefinition::SelectionSet(_) => None,
+    }
+}
+
 fn classify_graphql_request(body: Option<&[u8]>) -> GitHubAction {
     let Some(bytes) = body else {
         return err_action();
@@ -468,7 +669,7 @@ pub fn format_diff_stat(
 }
 
 /// Explicit truncation marker appended whenever any card field or total card output is capped.
-pub const TRUNCATION_MARKER: &str = "…[truncated]";
+pub const TRUNCATION_MARKER: &str = "… [truncated]";
 
 /// Maximum total characters emitted by [`GitHubCard::format_notification_text`].
 /// Well below Telegram's 4096-character message limit, leaving headroom for notifier suffixes.
@@ -494,13 +695,27 @@ fn is_forbidden_format_or_bidi(c: char) -> bool {
     matches!(
         c,
         '\u{0080}'..='\u{009F}'
+            | '\u{00AD}'
+            | '\u{034F}'
+            | '\u{0600}'..='\u{0605}'
             | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
             | '\u{180E}'
             | '\u{200B}'..='\u{200F}'
             | '\u{2028}'..='\u{202E}'
             | '\u{2060}'..='\u{206F}'
             | '\u{FEFF}'
             | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0000}'..='\u{E007F}'
+            | '\u{E0100}'..='\u{E01EF}'
     )
 }
 
@@ -546,6 +761,10 @@ pub fn sanitize_single_line(input: &str) -> String {
             continue;
         }
         if ('\0'..='\x1f').contains(&c) || c == '\x7f' || is_forbidden_format_or_bidi(c) {
+            continue;
+        }
+        if c == '@' {
+            out.push_str("(at)");
             continue;
         }
         out.push(c);
@@ -797,7 +1016,7 @@ impl GitHubCard {
                 let author = self
                     .pr_author
                     .as_deref()
-                    .map(|a| format!("@{}", cap_single_line(a, MAX_AUTHOR_CHARS)))
+                    .map(|a| cap_single_line(a, MAX_AUTHOR_CHARS))
                     .unwrap_or_else(|| unresolved.clone());
                 let head = self
                     .head_sha
@@ -835,7 +1054,7 @@ impl GitHubCard {
                 let author = self
                     .pr_author
                     .as_deref()
-                    .map(|a| format!("@{}", cap_single_line(a, MAX_AUTHOR_CHARS)))
+                    .map(|a| cap_single_line(a, MAX_AUTHOR_CHARS))
                     .unwrap_or_else(|| unresolved.clone());
                 let change = self
                     .target_summary
@@ -864,7 +1083,7 @@ impl GitHubCard {
                 let author = self
                     .pr_author
                     .as_deref()
-                    .map(|a| format!("@{}", cap_single_line(a, MAX_AUTHOR_CHARS)))
+                    .map(|a| cap_single_line(a, MAX_AUTHOR_CHARS))
                     .unwrap_or_else(|| unresolved.clone());
                 let change = self
                     .target_summary
@@ -1137,7 +1356,8 @@ Reuses Discord gate.",
         let text = resolved.format_notification_text();
         assert!(text.contains("openabdev/openab-sentinel"));
         assert!(text.contains("#95 — Phase 3 approval cards"));
-        assert!(text.contains("@pahud"));
+        assert!(text.contains("Author: pahud"), "{text}");
+        assert!(!text.contains("@pahud"), "{text}");
         assert!(text.contains("CI: success"));
         assert!(text.contains("3 files (+42/-10) | Adds informed cards. Reuses Discord gate."));
         assert!(text.contains("Enrichment: resolved"));
@@ -1232,7 +1452,7 @@ Reuses Discord gate.",
         card.enrichment_status = "resolved".into();
         let text = card.format_notification_text();
         assert!(text.contains("PR: #9 — Real title CI: success"), "{text}");
-        assert!(text.contains("Author: @alice bob"), "{text}");
+        assert!(text.contains("Author: alice bob"), "{text}");
         assert!(text.contains("Head: deadbeef1234 fake"), "{text}");
         assert!(text.contains("\nCI: failure\n"), "{text}");
         assert!(!text.contains('\u{202E}'));
@@ -1278,5 +1498,159 @@ Reuses Discord gate.",
             "{partial_text}"
         );
         assert!(partial_text.contains("Enrichment: partial"));
+    }
+
+    #[test]
+    fn sanitize_single_line_strips_extended_cf_tag_chars_and_neutralizes_mentions() {
+        let dirty = "hi\u{00AD}a\u{034F}b\u{0600}c\u{06DD}d\u{E0001}e\u{E0020}f @owner";
+        let clean = sanitize_single_line(dirty);
+        assert_eq!(clean, "hiabcdef (at)owner");
+        assert!(!clean.contains('@'));
+        for bad in [
+            '\u{00AD}',
+            '\u{034F}',
+            '\u{0600}',
+            '\u{06DD}',
+            '\u{E0001}',
+            '\u{E0020}',
+        ] {
+            assert!(!clean.contains(bad), "leaked U+{:04X}", bad as u32);
+        }
+
+        // Summary key
+        let issue_key = classify_card_base(
+            "PATCH",
+            "/repos/o/r/issues/5",
+            Some(
+                serde_json::json!({"title\u{00AD}@key": "x"})
+                    .to_string()
+                    .as_bytes(),
+            ),
+        );
+        let issue_key_text = issue_key.format_notification_text();
+        assert!(
+            issue_key_text.contains("fields: title(at)key"),
+            "{issue_key_text}"
+        );
+        assert!(!issue_key_text.contains('\u{00AD}'), "{issue_key_text}");
+        assert!(!issue_key_text.contains("@key"), "{issue_key_text}");
+
+        // Summary value
+        let issue_val = classify_card_base(
+            "PATCH",
+            "/repos/o/r/issues/5",
+            Some(
+                serde_json::json!({"state": "ping @admin\u{E0001}"})
+                    .to_string()
+                    .as_bytes(),
+            ),
+        );
+        let issue_val_text = issue_val.format_notification_text();
+        assert!(
+            issue_val_text.contains("state=ping (at)admin"),
+            "{issue_val_text}"
+        );
+        assert!(!issue_val_text.contains('\u{E0001}'), "{issue_val_text}");
+        assert!(!issue_val_text.contains("@admin"), "{issue_val_text}");
+
+        // GraphQL op/mutation
+        let mut gql = classify_card_base("POST", "/graphql", None);
+        gql.action_class = "github.graphql.mutation".into();
+        gql.graphql_operation = Some("Op\u{034F}\u{0600}@bot".into());
+        gql.graphql_mutation = Some("mut\u{06DD}\u{E0020}".into());
+        let gql_text = gql.format_notification_text();
+        assert!(gql_text.contains("Op(at)bot"), "{gql_text}");
+        assert!(gql_text.contains("mut"), "{gql_text}");
+        assert!(!gql_text.contains("@bot"), "{gql_text}");
+        assert!(!gql_text.contains('\u{034F}'), "{gql_text}");
+        assert!(!gql_text.contains('\u{0600}'), "{gql_text}");
+        assert!(!gql_text.contains('\u{06DD}'), "{gql_text}");
+        assert!(!gql_text.contains('\u{E0020}'), "{gql_text}");
+
+        // Ref and path fields
+        let mut ref_del = classify_card_base("DELETE", "/repos/o/r/git/refs/heads/x", None);
+        ref_del.ref_name = Some("heads/\u{00AD}main\u{E0001}@team".into());
+        let ref_text = ref_del.format_notification_text();
+        assert!(ref_text.contains("heads/main(at)team"), "{ref_text}");
+        assert!(!ref_text.contains("@team"), "{ref_text}");
+        assert!(!ref_text.contains('\u{00AD}'), "{ref_text}");
+        assert!(!ref_text.contains('\u{E0001}'), "{ref_text}");
+
+        let mut path_fallback = classify_card_base("DELETE", "/repos/o/r/git/refs/heads/x", None);
+        path_fallback.ref_name = None;
+        path_fallback.path = "/repos/o/r/git/refs/heads/\u{0600}@ops".into();
+        let path_text = path_fallback.format_notification_text();
+        assert!(path_text.contains("heads/(at)ops"), "{path_text}");
+        assert!(!path_text.contains("@ops"), "{path_text}");
+        assert!(!path_text.contains('\u{0600}'), "{path_text}");
+    }
+
+    #[test]
+    fn bind_graphql_merge_expected_head_oid_covers_variable_forms_and_rejections() {
+        let sha1 = "1111111111111111111111111111111111111111";
+        let sha2 = "2222222222222222222222222222222222222222";
+
+        // 1. Literal input without expectedHeadOid -> binds via variables form (never string concat of sha)
+        let literal = serde_json::json!({
+            "query": "mutation Merge { mergePullRequest(input: { pullRequestId: \"PR_1\" }) { clientMutationId } }"
+        });
+        let bound =
+            bind_graphql_merge_expected_head_oid(literal.to_string().as_bytes(), sha1).unwrap();
+        let bound_val: serde_json::Value = serde_json::from_slice(&bound).unwrap();
+        let bound_query = bound_val["query"].as_str().unwrap();
+        assert!(
+            !bound_query.contains(sha1),
+            "must not concatenate sha into query: {bound_query}"
+        );
+        assert!(
+            bound_query.contains("expectedHeadOid: $__ap_expected_head_oid"),
+            "{bound_query}"
+        );
+        assert_eq!(bound_val["variables"]["__ap_expected_head_oid"], sha1);
+
+        // 2. Explicit $oid variable form (missing value -> injected into variables)
+        let oid_var = serde_json::json!({
+            "query": "mutation Merge($oid: GitObjectID) { mergePullRequest(input: { pullRequestId: \"PR_1\", expectedHeadOid: $oid }) { clientMutationId } }",
+            "variables": {}
+        });
+        let bound_oid =
+            bind_graphql_merge_expected_head_oid(oid_var.to_string().as_bytes(), sha1).unwrap();
+        let bound_oid_val: serde_json::Value = serde_json::from_slice(&bound_oid).unwrap();
+        assert_eq!(bound_oid_val["variables"]["oid"], sha1);
+
+        // 3. Explicit $oid variable form with conflicting sha2 -> Err
+        let oid_conflict = serde_json::json!({
+            "query": "mutation Merge($oid: GitObjectID) { mergePullRequest(input: { pullRequestId: \"PR_1\", expectedHeadOid: $oid }) { clientMutationId } }",
+            "variables": { "oid": sha2 }
+        });
+        assert_eq!(
+            bind_graphql_merge_expected_head_oid(oid_conflict.to_string().as_bytes(), sha1),
+            Err("head_sha_mismatch")
+        );
+
+        // 4. Whole $input variable form -> injects expectedHeadOid
+        let input_var = serde_json::json!({
+            "query": "mutation Merge($input: MergePullRequestInput!) { mergePullRequest(input: $input) { clientMutationId } }",
+            "variables": { "input": { "pullRequestId": "PR_1" } }
+        });
+        let bound_in =
+            bind_graphql_merge_expected_head_oid(input_var.to_string().as_bytes(), sha1).unwrap();
+        let bound_in_val: serde_json::Value = serde_json::from_slice(&bound_in).unwrap();
+        assert_eq!(bound_in_val["variables"]["input"]["expectedHeadOid"], sha1);
+
+        // 5. Non-object variables -> Err
+        let bad_vars = serde_json::json!({
+            "query": "mutation Merge($input: MergePullRequestInput!) { mergePullRequest(input: $input) { clientMutationId } }",
+            "variables": ["not-an-object"]
+        });
+        assert!(
+            bind_graphql_merge_expected_head_oid(bad_vars.to_string().as_bytes(), sha1).is_err()
+        );
+
+        // 6. Unparseable query -> Err
+        let bad_query = serde_json::json!({ "query": "mutation { broken(" });
+        assert!(
+            bind_graphql_merge_expected_head_oid(bad_query.to_string().as_bytes(), sha1).is_err()
+        );
     }
 }

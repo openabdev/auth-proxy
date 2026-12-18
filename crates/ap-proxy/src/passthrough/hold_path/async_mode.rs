@@ -231,13 +231,13 @@ async fn drive(d: Drive) {
             .await
             {
                 Ok(b) => b,
-                Err(_reason) => {
+                Err(reason) => {
                     confirm.send(Confirm::ConnectFailed);
                     guard.phase = Phase::Done;
                     guard.write(
                         "head_sha_mismatch",
                         Some(&approver),
-                        Some("head_sha_mismatch"),
+                        Some(reason),
                         Some(409),
                     );
                     fin.finish(Final::SendFailed);

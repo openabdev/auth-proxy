@@ -160,8 +160,46 @@ async fn serve(
             .status(200)
             .header("content-type", "application/json")
             .body(full(
-                r#"{"data":{"node":{"number":42,"title":"GraphQL Merge PR","body":"Merge via GraphQL","additions":12,"deletions":4,"changedFiles":2,"author":{"login":"pahud"},"repository":{"nameWithOwner":"enrich-org/enrich-repo"},"commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"SUCCESS"}}}]}}}}"#,
+                r#"{"data":{"node":{"number":42,"title":"GraphQL Merge PR","body":"Merge via GraphQL","headRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","additions":12,"deletions":4,"changedFiles":2,"author":{"login":"pahud"},"repository":{"nameWithOwner":"enrich-org/enrich-repo"},"commits":{"nodes":[{"commit":{"oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","statusCheckRollup":{"state":"SUCCESS"}}}]}}}}"#,
             ))
+            .unwrap());
+    }
+    if parts.method == hyper::Method::POST
+        && parts.uri.path() == "/graphql"
+        && body.windows(13).any(|w| w == b"PR_gql_bind_1")
+        && body.windows(4).any(|w| w == b"node")
+    {
+        return Ok(hyper::Response::builder()
+            .status(200)
+            .header("content-type", "application/json")
+            .body(full(
+                r#"{"data":{"node":{"number":43,"title":"GraphQL Bind PR","body":"Bind headRefOid","headRefOid":"1111111111111111111111111111111111111111","additions":1,"deletions":0,"changedFiles":1,"author":{"login":"pahud"},"repository":{"nameWithOwner":"enrich-org/enrich-repo"},"commits":{"nodes":[{"commit":{"oid":"1111111111111111111111111111111111111111","statusCheckRollup":{"state":"SUCCESS"}}}]}}}}"#,
+            ))
+            .unwrap());
+    }
+    if parts.method == hyper::Method::POST
+        && parts.uri.path() == "/graphql"
+        && body.windows(15).any(|w| w == b"PR_gql_toctou_1")
+        && body.windows(4).any(|w| w == b"node")
+    {
+        static GQL_TOCTOU_HITS: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        let hit = GQL_TOCTOU_HITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let oid = if hit == 0 {
+            "1111111111111111111111111111111111111111"
+        } else {
+            "2222222222222222222222222222222222222222"
+        };
+        return Ok(hyper::Response::builder()
+            .status(200)
+            .header("content-type", "application/json")
+            .body(
+                Full::new(Bytes::from(format!(
+                    r#"{{"data":{{"node":{{"number":44,"title":"GraphQL TOCTOU PR","body":"Head moves","headRefOid":"{oid}","additions":1,"deletions":0,"changedFiles":1,"author":{{"login":"pahud"}},"repository":{{"nameWithOwner":"enrich-org/enrich-repo"}},"commits":{{"nodes":[{{"commit":{{"oid":"{oid}","statusCheckRollup":{{"state":"SUCCESS"}}}}}}]}}}}}}}}"#
+                )))
+                .map_err(|never: Infallible| match never {})
+                .boxed_unsync(),
+            )
             .unwrap());
     }
     if parts.method == hyper::Method::GET
@@ -4331,7 +4369,11 @@ graphql_mutations = ["mergePullRequest", "closePullRequest"]
             "card: {card_text}"
         );
         assert!(card_text.contains("#7 — Ship Phase 2"), "card: {card_text}");
-        assert!(card_text.contains("@pahud"), "card: {card_text}");
+        assert!(card_text.contains("Author: pahud"), "card: {card_text}");
+        assert!(
+            !card_text.contains("@pahud"),
+            "card must neutralize mentions: {card_text}"
+        );
         assert!(card_text.contains("CI: success"), "card: {card_text}");
         assert!(card_text.contains("3 files (+42/-10)"), "card: {card_text}");
         assert!(
@@ -4693,6 +4735,192 @@ graphql_mutations = ["mergePullRequest", "closePullRequest"]
         assert!(
             !recorded.iter().any(|r| r.method == "PUT"),
             "TOCTOU merge must fail closed and never send PUT: {recorded:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn github_merge_approve_under_no_credential_fails_closed_zero_puts() {
+        let (mock, f, notifier, _dir) = setup_github_async(None, 30).await;
+
+        let req = f
+            .builder(
+                &f.key,
+                "PUT",
+                "/github/repos/enrich-org/enrich-repo/pulls/7/merge",
+            )
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"commit_title":"Merge unpinned"}"#))
+            .unwrap();
+        let (p, b) = f.send(req).await.unwrap();
+        assert_eq!(p.status.as_u16(), 202);
+        let accepted: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        let id = accepted["request_id"].as_str().unwrap().to_string();
+
+        let calls = wait_for_notifications(&notifier, 1).await;
+        assert!(calls[0].1.contains("no_credential"), "card: {}", calls[0].1);
+
+        let _ = f.app.hold.approve(&id, "alice").await;
+
+        until("head_sha_unpinned refusal audit record", || {
+            audit_records(&f).iter().any(|r| {
+                r["request_id"] == id
+                    && r["transition"] == "head_sha_mismatch"
+                    && r["code"] == "head_sha_unpinned"
+            })
+        })
+        .await;
+
+        let recorded = mock.recorded();
+        assert!(
+            !recorded.iter().any(|r| r.method == "PUT"),
+            "approve under no_credential must never send PUT: {recorded:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn github_merge_approve_under_lookup_failed_fails_closed_zero_puts() {
+        let (mock, f, notifier, _dir) = setup_github_async(Some("ghp_proxy_fail_r3"), 30).await;
+
+        let req = f
+            .builder(
+                &f.key,
+                "PUT",
+                "/github/repos/missing-org/missing-repo/pulls/7/merge",
+            )
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"commit_title":"Merge after lookup_failed"}"#,
+            ))
+            .unwrap();
+        let (p, b) = f.send(req).await.unwrap();
+        assert_eq!(p.status.as_u16(), 202);
+        let accepted: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        let id = accepted["request_id"].as_str().unwrap().to_string();
+
+        let calls = wait_for_notifications(&notifier, 1).await;
+        assert!(calls[0].1.contains("lookup_failed"), "card: {}", calls[0].1);
+
+        let _ = f.app.hold.approve(&id, "alice").await;
+
+        until("head_sha_unpinned refusal audit record", || {
+            audit_records(&f).iter().any(|r| {
+                r["request_id"] == id
+                    && r["transition"] == "head_sha_mismatch"
+                    && r["code"] == "head_sha_unpinned"
+            })
+        })
+        .await;
+
+        let recorded = mock.recorded();
+        assert!(
+            !recorded.iter().any(|r| r.method == "PUT"),
+            "approve under lookup_failed must never send PUT: {recorded:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn graphql_merge_binds_expected_head_oid_with_variable_form() {
+        let (mock, f, notifier, _dir) = setup_github_async(Some("ghp_proxy_gql_bind_r3"), 30).await;
+        let sha1 = "1111111111111111111111111111111111111111";
+
+        let gql_body = serde_json::json!({
+            "operationName": "MergeWithOid",
+            "query": "mutation MergeWithOid($oid: GitObjectID) { mergePullRequest(input: { pullRequestId: \"PR_gql_bind_1\", expectedHeadOid: $oid }) { clientMutationId } }",
+            "variables": {}
+        });
+        let req = f
+            .builder(&f.key, "POST", "/github/graphql")
+            .header("content-type", "application/json")
+            .body(Body::from(gql_body.to_string()))
+            .unwrap();
+        let (p, b) = f.send(req).await.unwrap();
+        assert_eq!(p.status.as_u16(), 202);
+        let accepted: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        let id = accepted["request_id"].as_str().unwrap().to_string();
+
+        let calls = wait_for_notifications(&notifier, 1).await;
+        assert!(
+            calls[0].1.contains(sha1),
+            "GraphQL merge card must display pinned headRefOid: {}",
+            calls[0].1
+        );
+
+        assert_eq!(
+            f.app.hold.approve(&id, "alice").await,
+            ApproveResult::Success
+        );
+
+        until("completed audit record", || {
+            audit_records(&f)
+                .iter()
+                .any(|r| r["request_id"] == id && r["transition"] == "completed")
+        })
+        .await;
+
+        let forwarded = mock
+            .recorded()
+            .into_iter()
+            .find(|r| {
+                r.method == "POST"
+                    && r.uri == "/graphql"
+                    && r.body.windows(16).any(|w| w == b"mergePullRequest")
+            })
+            .expect("expected forwarded GraphQL mergePullRequest");
+        let fwd_json: serde_json::Value = serde_json::from_slice(&forwarded.body).unwrap();
+        assert_eq!(fwd_json["variables"]["oid"], sha1, "fwd: {fwd_json}");
+        assert!(
+            !fwd_json["query"].as_str().unwrap().contains(sha1),
+            "query must not concatenate sha1: {fwd_json}"
+        );
+    }
+
+    #[tokio::test]
+    async fn graphql_merge_head_ref_oid_toctou_fails_closed_never_forwards_sha2() {
+        let (mock, f, notifier, _dir) =
+            setup_github_async(Some("ghp_proxy_gql_toctou_r3"), 30).await;
+        let sha1 = "1111111111111111111111111111111111111111";
+
+        let gql_body = serde_json::json!({
+            "query": "mutation MergeIt { mergePullRequest(input: { pullRequestId: \"PR_gql_toctou_1\" }) { clientMutationId } }"
+        });
+        let req = f
+            .builder(&f.key, "POST", "/github/graphql")
+            .header("content-type", "application/json")
+            .body(Body::from(gql_body.to_string()))
+            .unwrap();
+        let (p, b) = f.send(req).await.unwrap();
+        assert_eq!(p.status.as_u16(), 202);
+        let accepted: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        let id = accepted["request_id"].as_str().unwrap().to_string();
+
+        let calls = wait_for_notifications(&notifier, 1).await;
+        assert!(
+            calls[0].1.contains(sha1),
+            "card must display pinned sha1: {}",
+            calls[0].1
+        );
+
+        let _ = f.app.hold.approve(&id, "alice").await;
+
+        until("head_sha_mismatch audit record", || {
+            audit_records(&f)
+                .iter()
+                .any(|r| r["request_id"] == id && r["transition"] == "head_sha_mismatch")
+        })
+        .await;
+
+        let forwarded_merges: Vec<_> = mock
+            .recorded()
+            .into_iter()
+            .filter(|r| {
+                r.method == "POST"
+                    && r.uri == "/graphql"
+                    && r.body.windows(16).any(|w| w == b"mergePullRequest")
+            })
+            .collect();
+        assert!(
+            forwarded_merges.is_empty(),
+            "GraphQL TOCTOU merge must never forward mergePullRequest: {forwarded_merges:?}"
         );
     }
 }

@@ -691,11 +691,14 @@ const MAX_STATUS_CHARS: usize = 32;
 const MAX_EXCERPT_CHARS: usize = 200;
 const MAX_KEY_CHARS: usize = 48;
 
-fn is_forbidden_format_or_bidi(c: char) -> bool {
+fn is_disallowed_card_char(c: char) -> bool {
+    let code = c as u32;
+    if c.is_control() || (code & 0xFFFE) == 0xFFFE {
+        return true;
+    }
     matches!(
         c,
-        '\u{0080}'..='\u{009F}'
-            | '\u{00AD}'
+        '\u{00AD}'
             | '\u{034F}'
             | '\u{0600}'..='\u{0605}'
             | '\u{061C}'
@@ -703,24 +706,35 @@ fn is_forbidden_format_or_bidi(c: char) -> bool {
             | '\u{070F}'
             | '\u{0890}'..='\u{0891}'
             | '\u{08E2}'
-            | '\u{180E}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
             | '\u{200B}'..='\u{200F}'
             | '\u{2028}'..='\u{202E}'
             | '\u{2060}'..='\u{206F}'
+            | '\u{2800}'
+            | '\u{3164}'
+            | '\u{E000}'..='\u{F8FF}'
+            | '\u{FDD0}'..='\u{FDEF}'
+            | '\u{FE00}'..='\u{FE0F}'
             | '\u{FEFF}'
-            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{FFA0}'
+            | '\u{FFF0}'..='\u{FFFB}'
             | '\u{110BD}'
             | '\u{110CD}'
             | '\u{13430}'..='\u{1343F}'
             | '\u{1BCA0}'..='\u{1BCA3}'
             | '\u{1D173}'..='\u{1D17A}'
-            | '\u{E0000}'..='\u{E007F}'
-            | '\u{E0100}'..='\u{E01EF}'
+            | '\u{E0000}'..='\u{E0FFF}'
+            | '\u{F0000}'..='\u{FFFFD}'
+            | '\u{100000}'..='\u{10FFFD}'
     )
 }
 
-/// Strip ASCII controls (`0x00..=0x1F`, `0x7F`), ANSI escape sequences (CSI/OSC/ESC), and
-/// Unicode format/Bidi override controls, then collapse all whitespace to single spaces.
+/// Strip ASCII/Unicode controls (`C0`/`DEL`/`C1`), ANSI escape sequences (CSI/OSC/ESC),
+/// Unicode format/Bidi controls, default-ignorable/variation-selector/filler codepoints,
+/// private-use areas, and noncharacters; neutralize `@` as `(at)`; and collapse all
+/// whitespace to single ASCII spaces.
 pub fn sanitize_single_line(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
@@ -760,7 +774,7 @@ pub fn sanitize_single_line(input: &str) -> String {
             out.push(' ');
             continue;
         }
-        if ('\0'..='\x1f').contains(&c) || c == '\x7f' || is_forbidden_format_or_bidi(c) {
+        if is_disallowed_card_char(c) {
             continue;
         }
         if c == '@' {
@@ -1498,6 +1512,56 @@ Reuses Discord gate.",
             "{partial_text}"
         );
         assert!(partial_text.contains("Enrichment: partial"));
+    }
+
+    #[test]
+    fn sanitize_single_line_strips_non_cf_dicp_fillers_pua_and_noncharacters() {
+        let residual = [
+            '\u{115F}',   // Hangul Choseong Filler
+            '\u{1160}',   // Hangul Jungseong Filler
+            '\u{17B4}',   // Khmer Vowel Inherent Aq
+            '\u{180B}',   // Mongolian Free Variation Selector One
+            '\u{2800}',   // Braille Pattern Blank
+            '\u{3164}',   // Hangul Filler
+            '\u{E000}',   // BMP Private Use Area start
+            '\u{F8FF}',   // BMP Private Use Area end
+            '\u{FDD0}',   // Noncharacter
+            '\u{FE00}',   // Variation Selector-1
+            '\u{FFA0}',   // Halfwidth Hangul Filler
+            '\u{FFFF}',   // Noncharacter
+            '\u{F0000}',  // Supplementary PUA-A
+            '\u{100000}', // Supplementary PUA-B
+            '\u{E0080}',  // Plane-14 Default_Ignorable gap start
+            '\u{E00FF}',  // Plane-14 Default_Ignorable gap end
+            '\u{E01F0}',  // Plane-14 post-VS-supplement start
+            '\u{E0FFF}',  // Plane-14 Default_Ignorable end
+        ];
+        let mut dirty = String::from("ok ");
+        for ch in residual {
+            dirty.push(ch);
+        }
+        dirty.push_str(" 中文");
+
+        let clean = sanitize_single_line(&dirty);
+        assert_eq!(clean, "ok 中文");
+        for bad in residual {
+            assert!(!clean.contains(bad), "leaked U+{:04X}", bad as u32);
+        }
+
+        let card = classify_card_base(
+            "PATCH",
+            "/repos/o/r/issues/7",
+            Some(
+                serde_json::json!({"title": "Ship\u{FE00}\u{180B}\u{115F}\u{3164}\u{E000} now"})
+                    .to_string()
+                    .as_bytes(),
+            ),
+        );
+        let rendered = card.format_notification_text();
+        assert!(rendered.contains("Ship now"), "{rendered}");
+        for bad in ['\u{FE00}', '\u{180B}', '\u{115F}', '\u{3164}', '\u{E000}'] {
+            assert!(!rendered.contains(bad), "card leaked U+{:04X}", bad as u32);
+        }
     }
 
     #[test]

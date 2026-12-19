@@ -725,8 +725,7 @@ fn is_disallowed_card_char(c: char) -> bool {
             | '\u{13430}'..='\u{1343F}'
             | '\u{1BCA0}'..='\u{1BCA3}'
             | '\u{1D173}'..='\u{1D17A}'
-            | '\u{E0000}'..='\u{E007F}'
-            | '\u{E0100}'..='\u{E01EF}'
+            | '\u{E0000}'..='\u{E0FFF}'
             | '\u{F0000}'..='\u{FFFFD}'
             | '\u{100000}'..='\u{10FFFD}'
     )
@@ -1532,6 +1531,10 @@ Reuses Discord gate.",
             '\u{FFFF}',   // Noncharacter
             '\u{F0000}',  // Supplementary PUA-A
             '\u{100000}', // Supplementary PUA-B
+            '\u{E0080}',  // Plane-14 Default_Ignorable gap start
+            '\u{E00FF}',  // Plane-14 Default_Ignorable gap end
+            '\u{E01F0}',  // Plane-14 post-VS-supplement start
+            '\u{E0FFF}',  // Plane-14 Default_Ignorable end
         ];
         let mut dirty = String::from("ok ");
         for ch in residual {
